@@ -17,9 +17,15 @@ struct TripView: View {
                     PageHeader(title: "行程", subtitle: "本地 GPS · 安吉星历史行程")
                     trailRefreshCard
                     TripRecordCard()
-                    if let t = trips.first { latestCard(t) }
+                    if let t = trips.first {
+                        NavigationLink { TripDetailView(trip: t) } label: { latestCard(t) }
+                            .buttonStyle(.plain)
+                    }
                     weekStats
-                    ForEach(trips.prefix(10)) { trip in tripRow(trip) }
+                    ForEach(trips.prefix(10)) { trip in
+                        NavigationLink { TripDetailView(trip: trip) } label: { tripRow(trip) }
+                            .buttonStyle(.plain)
+                    }
                     if trips.isEmpty {
                         GlassCard(radius: 24) {
                             Text("暂无行程记录").font(.caption).foregroundColor(DT.textSub)
