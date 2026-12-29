@@ -29,14 +29,15 @@ struct ContentView: View {
             HomeView(tab: $tab)
                 .tabItem { Label("首页", systemImage: "house") }.tag(0)
             CockpitView()
-                .tabItem { Label("驾驶舱", systemImage: "gauge.with.needle") }.tag(1)
+                .tabItem { Label("驾驶舱", systemImage: "speedometer") }.tag(1)
             DataView()
-                .tabItem { Label("数据", systemImage: "list.bullet") }.tag(2)
+                .tabItem { Label("数据", systemImage: "chart.bar") }.tag(2)
             DiagnosticsView()
-                .tabItem { Label("诊断", systemImage: "exclamationmark.circle") }.tag(3)
+                .tabItem { Label("诊断", systemImage: "wrench.and.screwdriver") }.tag(3)
             TripView()
-                .tabItem { Label("行程", systemImage: "road.lanes") }.tag(4)
+                .tabItem { Label("行程", systemImage: "map") }.tag(4)
         }
         .tint(DT.accent)
+        .environment(\.font, .system(size: 11, weight: .medium))
     }
 }

@@ -5,6 +5,7 @@ import SwiftUI
 
 private struct ParamCell: View {
     let label: String
+    var icon: String? = nil
     let value: String
     let unit: String
     var fraction: Double? = nil
@@ -12,12 +13,15 @@ private struct ParamCell: View {
     var body: some View {
         GlassCard(radius: 24) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(label).font(.caption).foregroundColor(DT.textSub)
+                HStack(spacing: 5) {
+                    if let icon { Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundColor(color) }
+                    Text(label).font(.system(size: 13, weight: .medium)).foregroundColor(DT.textSub)
+                }
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(value).font(.system(size: 30, weight: .bold, design: .rounded))
+                    Text(value).font(.system(size: 28, weight: .heavy, design: .rounded))
                         .foregroundColor(.white).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.6)
-                    Text(unit).font(.caption).foregroundColor(DT.textSub)
+                    Text(unit).font(.system(size: 12, weight: .medium)).foregroundColor(DT.textSub)
                 }
                 Capsule().fill(Color.white.opacity(0.10)).frame(height: 4)
                     .overlay(alignment: .leading) {
@@ -188,17 +192,17 @@ struct CockpitView: View {
                     rpmGauge
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: DT.cardSpacing), count: 3),
                               spacing: DT.cardSpacing) {
-                        ParamCell(label: "冷却液", value: fmt(obd.coolantC), unit: "°C",
+                        ParamCell(label: "冷却液", icon: "thermometer.medium", value: fmt(obd.coolantC), unit: "°C",
                                   fraction: obd.coolantC.map { Double($0) / 130 })
-                        ParamCell(label: "机油温度", value: fmt(obd.oilTempC), unit: "°C",
+                        ParamCell(label: "机油温度", icon: "oilcan", value: fmt(obd.oilTempC), unit: "°C",
                                   fraction: obd.oilTempC.map { Double($0) / 150 }, color: DT.warn)
-                        ParamCell(label: "变速箱", value: fmt(obd.transTempC), unit: "°C",
+                        ParamCell(label: "变速箱", icon: "gearshape.2", value: fmt(obd.transTempC), unit: "°C",
                                   fraction: obd.transTempC.map { Double($0) / 130 }, color: DT.cyan)
-                        ParamCell(label: "空气流量", value: fmt(obd.mafGs), unit: "g/s",
+                        ParamCell(label: "空气流量", icon: "wind", value: fmt(obd.mafGs), unit: "g/s",
                                   fraction: obd.mafGs.map { $0 / 150 })
-                        ParamCell(label: "节气门", value: fmt(obd.throttlePercent), unit: "%",
+                        ParamCell(label: "节气门", icon: "gauge.with.needle", value: fmt(obd.throttlePercent), unit: "%",
                                   fraction: obd.throttlePercent.map { Double($0) / 100 }, color: DT.cyan)
-                        ParamCell(label: "电瓶电压", value: fmt(obd.voltage), unit: "V",
+                        ParamCell(label: "电瓶电压", icon: "bolt", value: fmt(obd.voltage), unit: "V",
                                   fraction: obd.voltage.map { $0 / 16 })
                     }
                 }
@@ -210,31 +214,39 @@ struct CockpitView: View {
     }
 
     private var rpmGauge: some View {
-        ZStack {
+        ZStack(alignment: .center) {
             Circle().trim(from: 0, to: 0.75)
                 .stroke(Color.white.opacity(0.12), style: StrokeStyle(lineWidth: 16, lineCap: .round))
                 .rotationEffect(.degrees(135))
+                .frame(width: 300, height: 300)
             Circle().trim(from: 0.75 * 6500 / 8000, to: 0.75)
                 .stroke(DT.error, style: StrokeStyle(lineWidth: 16, lineCap: .round))
                 .rotationEffect(.degrees(135))
+                .frame(width: 300, height: 300)
             if let rpm = obd.rpm {
                 Circle().trim(from: 0, to: 0.75 * min(Double(rpm) / 8000, 1))
                     .stroke(DT.accent, style: StrokeStyle(lineWidth: 16, lineCap: .round))
                     .rotationEffect(.degrees(135))
+                    .frame(width: 300, height: 300)
                     .animation(.easeOut(duration: 0.18), value: rpm)
             }
-            VStack(spacing: 2) {
+            VStack(alignment: .center, spacing: 2) {
                 Text(obd.gearDisplayText)
                     .font(.system(size: 24, weight: .heavy, design: .rounded))
                     .foregroundColor(DT.accent)
+                    .multilineTextAlignment(.center)
                 Text(fmt(obd.speedKmh))
                     .font(.system(size: 84, weight: .heavy, design: .rounded))
                     .foregroundColor(.white).monospacedDigit()
-                Text("km/h · \(fmt(obd.rpm)) rpm")
+                    .multilineTextAlignment(.center)
+                Text("km/h \u00b7 \(fmt(obd.rpm)) rpm")
                     .font(.subheadline).foregroundColor(DT.textSub).monospacedDigit()
+                    .multilineTextAlignment(.center)
             }
+            .frame(width: 300, height: 300, alignment: .center)
         }
-        .frame(height: 320)
+        .frame(width: 320, height: 320, alignment: .center)
+        .frame(maxWidth: .infinity, alignment: .center)
         .padding(.vertical, 8)
     }
 }
@@ -265,7 +277,7 @@ struct DataView: View {
                         ParamCell(label: "燃油流量\(obd.fuelRateEstimated ? "（估算）" : "")",
                                   value: fmt(obd.fuelRateLph), unit: "L/h",
                                   fraction: obd.fuelRateLph.map { $0 / 30 })
-                        ParamCell(label: "空气流量", value: fmt(obd.mafGs), unit: "g/s",
+                        ParamCell(label: "空气流量", icon: "wind", value: fmt(obd.mafGs), unit: "g/s",
                                   fraction: obd.mafGs.map { $0 / 150 }, color: DT.cyan)
                     }
                     Text("不支持的参数保持 --，不估算冒充实测。")
