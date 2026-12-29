@@ -25,13 +25,26 @@ struct TripDetailView: View {
     @AppStorage("apex.tripFuelPrice98") private var price98 = 0.0
     @State private var selectedGrade = 95
     @State private var gradeInitialized = false
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var fuelPrice = FuelPriceService.shared
+    // 观察快照库：OBD 定期快照到达后行程油量自动刷新，不用退出重进
+    @ObservedObject private var obdSnapshots = OBDSnapshotStore.shared
+    @ObservedObject private var obdFuelUse = OBDFuelUseStore.shared
 
-    private var unitPrice: Double {
+    /// 手动单价（用户填写，>0 时优先）；未填则用自动抓取的南京指导价
+    private var manualPrice: Double {
         switch selectedGrade {
         case 92: return price92
         case 98: return price98
         default: return price95
         }
+    }
+    private var autoPrice: Double? { fuelPrice.current?.price(for: selectedGrade) }
+    private var unitPrice: Double { manualPrice > 0 ? manualPrice : (autoPrice ?? 0) }
+    private var priceSourceText: String {
+        if manualPrice > 0 { return "用户设定" }
+        if fuelPrice.current != nil { return "中国石化 · 南京指导价" }
+        return "未获取，填单价"
     }
     private var unitPriceBinding: Binding<Double> {
         Binding(get: { unitPrice },
@@ -43,9 +56,29 @@ struct TripDetailView: View {
                     }
                 })
     }
+    /// OBD 实测耗油（燃油流量/MAF 积分累计，起终点样本作差）；
+    /// 该时段 OBD 未连/断档/不支持时为 nil。本地行程已有实测值时兜底。
+    private var measuredFuel: (liters: Double, source: String)? {
+        if let end = trip.endTime,
+           let m = obdFuelUse.measured(start: trip.startTime, end: end) { return m }
+        if let l = trip.fuelConsumptionL { return (l, "本地记录") }
+        return nil
+    }
     private var estimatedCost: Double? {
-        guard let liters = trip.fuelConsumptionL, unitPrice > 0 else { return nil }
+        guard let liters = measuredFuel?.liters, unitPrice > 0 else { return nil }
         return liters * unitPrice
+    }
+    /// OBD 油量快照匹配：出发/结束最近快照（连接、断开、行驶中定期自动记录）
+    private var obdFuel: (start: OBDFuelSnapshot?, end: OBDFuelSnapshot?) {
+        guard let end = trip.endTime else { return (nil, nil) }
+        return obdSnapshots.match(start: trip.startTime, end: end)
+    }
+    private func zhTime(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm"
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        return f.string(from: d)
     }
     /// 驾驶评分（DriveOS 公式）：急加/急刹折算每百公里扣分，里程<1km 不评分
     private var drivingScore: (score: Int, grade: String, color: Color)? {
@@ -107,7 +140,25 @@ struct TripDetailView: View {
         .background(ApexBackground())
         .navigationTitle("行程详情")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button { dismiss() } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "chevron.left").font(.subheadline).bold()
+                        Text("返回").font(.subheadline).bold()
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Color.white.opacity(0.14))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(PressScaleStyle())
+            }
+        }
         .task { await loadTrack() }
+        .task { await fuelPrice.refreshIfNeeded() }
         .onDisappear {
             playbackTask?.cancel()
             playbackTask = nil
@@ -132,7 +183,15 @@ struct TripDetailView: View {
                     }
                     Text("驾驶评分").font(.caption2).foregroundColor(DT.textAux)
                 }
-                Text(s.grade).font(.subheadline).bold().foregroundColor(s.color)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(s.grade).font(.subheadline).bold().foregroundColor(s.color)
+                    if let km = trip.distanceKm, km > 0,
+                       let a = trip.harshAccel, let b = trip.harshBrake {
+                        Text(String(format: "急加速 %.1f 次/百公里 · 急刹 %.1f 次/百公里",
+                                    Double(a) * 100 / km, Double(b) * 100 / km))
+                            .font(.caption2).foregroundColor(DT.textAux)
+                    }
+                }
             } else {
                 Image(systemName: "steeringwheel").font(.caption2).foregroundColor(DT.textAux)
                 Text("暂无评分").font(.caption2).bold().foregroundColor(DT.textAux)
@@ -142,19 +201,34 @@ struct TripDetailView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: 行程油耗（本地有实测才显示，无则 --）
+    // MARK: 行程油耗（OBD 快照 + 实测积分，照 DriveOS）
     private var fuelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("行程油耗").font(.headline).foregroundColor(.white)
             GlassCard {
                 VStack(spacing: 0) {
-                    infoRow("耗油量", trip.fuelConsumptionL.map { String(format: "%.2f L", $0) } ?? "--")
+                    infoRow("出发油量", obdFuel.start.map { String(format: "%.1f%%（OBD %@ 记录）", $0.fuelPercent, zhTime($0.time)) } ?? "暂无 OBD 油量记录")
                     rowDivider
-                    infoRow("百公里油耗", per100Text)
+                    infoRow("结束油量", obdFuel.end.map { String(format: "%.1f%%（OBD %@ 记录）", $0.fuelPercent, zhTime($0.time)) } ?? "暂无 OBD 油量记录")
                     rowDivider
-                    Text(trip.fuelConsumptionL == nil
-                         ? "该行程无实测耗油数据（安吉星行程接口无耗油字段），不估算填充"
-                         : "耗油量为本地记录的实测值")
+                    // 实测（OBD 燃油流量/MAF 积分）；无实测显示 --，不估算冒充。
+                    // 两位小数：短行程约 0.02L，一位小数会显示 0.0L 与油费对不上
+                    if let m = measuredFuel {
+                        infoRow("实测耗油量", String(format: "%.2f L（OBD %@）", m.liters, m.source))
+                        rowDivider
+                        infoRow("实测百公里油耗",
+                                (trip.distanceKm ?? 0) > 0
+                                ? String(format: "%.2f L/100 km", m.liters / (trip.distanceKm ?? 1) * 100)
+                                : "--")
+                    } else {
+                        infoRow("耗油量", "--")
+                        rowDivider
+                        infoRow("百公里油耗", "--")
+                    }
+                    rowDivider
+                    Text(measuredFuel != nil
+                         ? "耗油量为蓝牙 OBD 实测（燃油流量积分累计，行程起终点作差）；起终点油量取 OBD 连接期间自动记录的最近快照（括号内为记录时刻）"
+                         : "该行程无 OBD 实测油耗（时段内未连上/断档/不支持），安吉星行程接口无耗油字段，不估算填充；起终点油量取蓝牙 OBD 连接期间自动记录的最近快照（括号内为记录时刻）")
                         .font(.caption2).foregroundColor(DT.textAux)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 10)
@@ -162,15 +236,11 @@ struct TripDetailView: View {
             }
         }
     }
-    private var per100Text: String {
-        guard let liters = trip.fuelConsumptionL, let km = trip.distanceKm, km > 0 else { return "--" }
-        return String(format: "%.2f L/100 km", liters / km * 100)
-    }
 
     // MARK: 油费（单价用户填写）
     private var costSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("油费").font(.headline).foregroundColor(.white)
+            Text(measuredFuel != nil ? "油费（按实测耗油）" : "油费").font(.headline).foregroundColor(.white)
             GlassCard {
                 VStack(spacing: 0) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -208,6 +278,11 @@ struct TripDetailView: View {
                     rowDivider
                     infoRow("油费金额", estimatedCost.map { String(format: "¥%.2f", $0) } ?? "--")
                     rowDivider
+                    infoRow("计价日期", fuelPrice.current?.adjustDate.isEmpty == false && manualPrice <= 0
+                            ? "\(fuelPrice.current!.adjustDate) 调价" : tripDateText)
+                    rowDivider
+                    infoRow("计价地区", "南京")
+                    rowDivider
                     infoRow("油品", "\(selectedGrade) 号汽油")
                     rowDivider
                     HStack {
@@ -223,11 +298,30 @@ struct TripDetailView: View {
                     }
                     .padding(.vertical, 12)
                     rowDivider
-                    infoRow("价格来源", unitPrice > 0 ? "用户设定" : "未设定，填单价")
+                    infoRow("价格来源", priceSourceText)
+                    if manualPrice > 0, autoPrice != nil {
+                        rowDivider
+                        Button {
+                            switch selectedGrade {
+                            case 92: price92 = 0
+                            case 98: price98 = 0
+                            default: price95 = 0
+                            }
+                        } label: {
+                            HStack {
+                                Text("恢复南京指导价").foregroundColor(DT.accent)
+                                Spacer()
+                                Text(String(format: "%.2f 元/升", autoPrice ?? 0))
+                                    .foregroundColor(DT.textSub)
+                            }
+                            .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
             if unitPrice <= 0 {
-                Text("填入每升单价后显示油费金额（耗油量无数据时油费为 --）")
+                Text(fuelPrice.fetching ? "正在获取南京指导价…" : "指导价获取失败，填入每升单价后显示油费金额")
                     .font(.caption2).foregroundColor(DT.textAux)
             }
         }
@@ -472,6 +566,12 @@ struct TripDetailView: View {
         f.timeZone = TimeZone(identifier: "Asia/Shanghai")
         return f.string(from: d)
     }
+    private var tripDateText: String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        return f.string(from: trip.startTime)
+    }
     private var region: MKCoordinateRegion {
         let lats = coords.map { $0.latitude }, lons = coords.map { $0.longitude }
         let cLat = ((lats.min() ?? 0) + (lats.max() ?? 0)) / 2
@@ -484,7 +584,7 @@ struct TripDetailView: View {
     }
     private func pin(color: Color, text: String, textColor: Color) -> some View {
         Text(text).font(.caption).bold().foregroundColor(textColor)
-            .frame(width: 28, height: 28).background(color).clipShape(Circle())
+            .frame(width: 32, height: 32).background(color).clipShape(Circle())
             .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
             .shadow(color: color.opacity(0.8), radius: 6)
     }
