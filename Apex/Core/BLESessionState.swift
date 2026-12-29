@@ -1,0 +1,251 @@
+import Foundation
+
+/// BLE 四层状态的单一事实源（R2.2）。
+/// BLE_CONNECTED ≠ OBD_SESSION_READY ≠ VEHICLE_DATA_RECEIVING ≠ VEHICLE_DATA_VALID。
+enum BLESessionState: String, CaseIterable {
+    case disconnected
+    case scanning
+    case connecting
+    case bleConnected
+    case discoveringServices
+    case subscribingNotifications
+    case initializingOBD
+    case sessionReady
+    case receivingData
+    case dataValid
+    case reconnecting
+    case failed
+
+    var isBLEConnected: Bool {
+        switch self {
+        case .bleConnected, .discoveringServices, .subscribingNotifications,
+             .initializingOBD, .sessionReady, .receivingData, .dataValid:
+            return true
+        case .disconnected, .scanning, .connecting, .reconnecting, .failed:
+            return false
+        }
+    }
+    var isSessionReady: Bool {
+        self == .sessionReady || self == .receivingData || self == .dataValid
+    }
+    var isReceivingData: Bool { self == .receivingData || self == .dataValid }
+    var isDataValid: Bool { self == .dataValid }
+
+    var uiText: String {
+        switch self {
+        case .disconnected: return "未连接"
+        case .scanning: return "扫描中"
+        case .connecting: return "连接中"
+        case .bleConnected: return "蓝牙已连接"
+        case .discoveringServices, .subscribingNotifications, .initializingOBD:
+            return "正在初始化"
+        case .sessionReady: return "设备就绪"
+        case .receivingData: return "正在读取"
+        case .dataValid: return "实时数据正常"
+        case .reconnecting: return "重新连接中"
+        case .failed: return "连接失败"
+        }
+    }
+}
+
+enum VehicleDataState: String {
+    case unavailable
+    case receiving
+    case valid
+    case stale
+}
+
+/// 纯值类型状态机：不依赖 CoreBluetooth，可单测模拟事件。
+/// 每次连接生成新 Session ID；断开/新连接递增 generation，
+/// 旧 Session 的异步回调、队列与探测任务凭 ID/generation 被拒绝。
+struct BLESessionMachine {
+    private(set) var state: BLESessionState = .disconnected
+    private(set) var dataState: VehicleDataState = .unavailable
+    private(set) var sessionID: UUID?
+    private(set) var peripheralID: UUID?
+    private(set) var generation: Int = 0
+    private(set) var probeToken: Int?
+    private(set) var protocolSwitchCount: Int = 0
+    private(set) var reconnectAttempts: Int = 0
+    private(set) var lastDataAt: Date?
+    private(set) var lastValidDataAt: Date?
+    private(set) var manualDisconnect: Bool = false
+
+    static let maxProtocolSwitches = 3
+    static let maxReconnectAttempts = 10
+    static let reconnectDelays: [Double] = [2, 5, 10, 20, 30]
+
+    private static let legal: [BLESessionState: Set<BLESessionState>] = [
+        .disconnected: [.scanning, .connecting, .reconnecting, .failed],
+        .scanning: [.disconnected, .connecting, .failed],
+        .connecting: [.bleConnected, .disconnected, .reconnecting, .failed],
+        .bleConnected: [.discoveringServices, .initializingOBD, .disconnected, .reconnecting, .failed],
+        .discoveringServices: [.subscribingNotifications, .initializingOBD, .disconnected, .reconnecting, .failed],
+        .subscribingNotifications: [.initializingOBD, .disconnected, .reconnecting, .failed],
+        .initializingOBD: [.sessionReady, .disconnected, .reconnecting, .failed],
+        .sessionReady: [.receivingData, .initializingOBD, .disconnected, .reconnecting, .failed],
+        .receivingData: [.dataValid, .sessionReady, .initializingOBD, .disconnected, .reconnecting, .failed],
+        .dataValid: [.receivingData, .sessionReady, .initializingOBD, .disconnected, .reconnecting, .failed],
+        .reconnecting: [.scanning, .connecting, .disconnected, .failed],
+        .failed: [.scanning, .connecting, .reconnecting, .disconnected],
+    ]
+
+    mutating func startScanning() -> Bool {
+        guard sessionID == nil else { return false }
+        return transition(to: .scanning)
+    }
+
+    mutating func stopScanning() {
+        if state == .scanning { _ = transition(to: .disconnected) }
+    }
+
+    /// 新连接（含切换设备）：旧 Session 立即失效。
+    @discardableResult
+    mutating func beginConnection(peripheralID: UUID) -> UUID {
+        generation += 1
+        let id = UUID()
+        sessionID = id
+        self.peripheralID = peripheralID
+        probeToken = nil
+        protocolSwitchCount = 0
+        dataState = .unavailable
+        lastDataAt = nil
+        lastValidDataAt = nil
+        manualDisconnect = false
+        state = .connecting
+        return id
+    }
+
+    /// 状态恢复时外设已连接：同样建立全新 Session。
+    @discardableResult
+    mutating func restoreConnected(peripheralID: UUID) -> UUID {
+        let id = beginConnection(peripheralID: peripheralID)
+        state = .bleConnected
+        return id
+    }
+
+    func accepts(peripheralID: UUID, sessionID: UUID? = nil) -> Bool {
+        guard self.peripheralID == peripheralID, self.sessionID != nil else { return false }
+        if let sessionID { return self.sessionID == sessionID }
+        return true
+    }
+
+    mutating func transition(to next: BLESessionState,
+                             peripheralID: UUID? = nil,
+                             sessionID: UUID? = nil) -> Bool {
+        if let peripheralID, !accepts(peripheralID: peripheralID, sessionID: sessionID) {
+            return false
+        }
+        if state == next { return true }
+        guard Self.legal[state]?.contains(next) == true else { return false }
+        state = next
+        if next == .sessionReady, dataState == .valid || dataState == .receiving {
+            dataState = .stale
+        }
+        return true
+    }
+
+    /// 同一 Session 只允许一个探测任务；返回 token，旧 token 失效。
+    mutating func beginProbe(sessionID: UUID) -> Int? {
+        guard self.sessionID == sessionID, probeToken == nil,
+              state.isBLEConnected, !state.isSessionReady else { return nil }
+        generation += 1
+        probeToken = generation
+        return probeToken
+    }
+
+    func isProbeCurrent(_ token: Int, sessionID: UUID) -> Bool {
+        probeToken == token && self.sessionID == sessionID
+    }
+
+    mutating func endProbe(token: Int) {
+        if probeToken == token { probeToken = nil }
+    }
+
+    /// AD20↔ELM 互跳上限，防无限切换。
+    mutating func registerProtocolSwitch() -> Bool {
+        protocolSwitchCount += 1
+        return protocolSwitchCount <= Self.maxProtocolSwitches
+    }
+
+    mutating func resetProtocolSwitches() { protocolSwitchCount = 0 }
+
+    func canWrite(peripheralID: UUID, sessionID: UUID,
+                  characteristicBelongsToPeripheral: Bool) -> Bool {
+        guard characteristicBelongsToPeripheral,
+              accepts(peripheralID: peripheralID, sessionID: sessionID) else { return false }
+        switch state {
+        case .initializingOBD, .sessionReady, .receivingData, .dataValid:
+            return true
+        default:
+            return false
+        }
+    }
+
+    func canAcceptNotification(peripheralID: UUID, sessionID: UUID?,
+                               characteristicMatchesExpected: Bool) -> Bool {
+        characteristicMatchesExpected
+            && accepts(peripheralID: peripheralID, sessionID: sessionID)
+            && state.isBLEConnected
+    }
+
+    /// 收到协议有效响应；valid=true 还须字段通过有效性检查（调用方判定）。
+    @discardableResult
+    mutating func markDataReceived(valid: Bool, at date: Date = Date()) -> Bool {
+        guard state.isSessionReady else { return false }
+        lastDataAt = date
+        if valid {
+            lastValidDataAt = date
+            dataState = .valid
+            state = .dataValid
+        } else {
+            if dataState != .valid { dataState = .receiving }
+            if state == .sessionReady { state = .receivingData }
+        }
+        return true
+    }
+
+    /// 数据超时：实时标识清除，回到设备就绪（历史数据由上层区分）。
+    @discardableResult
+    mutating func checkDataTimeout(now: Date = Date(), threshold: TimeInterval = 8) -> Bool {
+        guard state.isReceivingData, let last = lastValidDataAt ?? lastDataAt,
+              now.timeIntervalSince(last) >= threshold else { return false }
+        state = .sessionReady
+        dataState = .stale
+        return true
+    }
+
+    /// 断开/失败：Session 失效，旧队列与回调全部作废。
+    mutating func disconnect(manual: Bool, willReconnect: Bool) {
+        generation += 1
+        sessionID = nil
+        peripheralID = nil
+        probeToken = nil
+        dataState = .unavailable
+        lastDataAt = nil
+        lastValidDataAt = nil
+        manualDisconnect = manual
+        state = willReconnect && !manual ? .reconnecting : .disconnected
+    }
+
+    mutating func fail() {
+        generation += 1
+        sessionID = nil
+        peripheralID = nil
+        probeToken = nil
+        dataState = .unavailable
+        state = .failed
+    }
+
+    /// 退避延迟；手动断开或超上限返回 nil（停止重连）。
+    mutating func nextReconnectDelay() -> Double? {
+        guard !manualDisconnect, reconnectAttempts < Self.maxReconnectAttempts else { return nil }
+        let delay = Self.reconnectDelays[min(reconnectAttempts, Self.reconnectDelays.count - 1)]
+        reconnectAttempts += 1
+        if sessionID == nil { state = .reconnecting }
+        return delay
+    }
+
+    mutating func resetReconnect() { reconnectAttempts = 0 }
+    mutating func setManualDisconnect(_ value: Bool) { manualDisconnect = value }
+}

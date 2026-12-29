@@ -186,6 +186,8 @@ enum AdapterConnectionState: String {
 /// 业务页面经 TelemetryStore 读取，不直接依赖具体设备管理器。
 struct AdapterExtras {
     var connectedName: String?
+    var sessionState: BLESessionState = .disconnected
+    var vehicleDataState: VehicleDataState = .unavailable
     var statusText: String = "未连接"
     var gearDisplayText: String = "--"
     var calibratedSpeedKmh: Int?
@@ -319,8 +321,15 @@ final class AD20Adapter: OBDProtocolAdapter {
 
     var connectionState: AdapterConnectionState {
         guard let manager = managerIfAvailable else { return .disconnected }
-        if manager.isConnected { return handler == nil ? .connected : .streaming }
-        return manager.scanning ? .scanning : .disconnected
+        switch manager.sessionState {
+        case .dataValid, .receivingData: return .streaming
+        case .bleConnected, .discoveringServices, .subscribingNotifications,
+             .initializingOBD, .sessionReady: return .connected
+        case .connecting, .reconnecting: return .connecting
+        case .scanning: return .scanning
+        case .failed: return .error
+        case .disconnected: return .disconnected
+        }
     }
 
     func connect() { managerForConnect.resumeAutoConnect() }
@@ -364,7 +373,9 @@ final class AD20Adapter: OBDProtocolAdapter {
         guard let manager = managerIfAvailable else { return AdapterExtras() }
         var e = AdapterExtras()
         e.connectedName = manager.connectedName
-        e.statusText = manager.statusText
+        e.sessionState = manager.sessionState
+        e.vehicleDataState = manager.vehicleDataState
+        e.statusText = manager.vehicleDataState == .stale ? "数据中断" : manager.statusText
         e.gearDisplayText = manager.isConnected ? manager.gearDisplayText : "--"
         e.calibratedSpeedKmh = manager.isConnected ? manager.calibratedSpeedKmh : nil
         e.calibratedSpeedExact = manager.isConnected ? manager.calibratedSpeedExact : nil
@@ -605,6 +616,8 @@ final class TelemetryStore: ObservableObject {
             if !Self.sameTelemetry(self.telemetry, t) { self.telemetry = t }
             let e = adapter.extras()
             if e.connectedName != self.extras.connectedName
+                || e.sessionState != self.extras.sessionState
+                || e.vehicleDataState != self.extras.vehicleDataState
                 || e.statusText != self.extras.statusText
                 || e.gearDisplayText != self.extras.gearDisplayText
                 || e.calibratedSpeedExact != self.extras.calibratedSpeedExact
@@ -651,7 +664,11 @@ final class TelemetryStore: ObservableObject {
         validValue(p).map { Int($0.rounded()) }
     }
 
-    var isConnected: Bool { extras.connectedName != nil }
+    /// BLE 层连接（不代表数据有效）；绿点只认 isDataValid
+    var isConnected: Bool { extras.sessionState.isBLEConnected }
+    var isSessionReady: Bool { extras.sessionState.isSessionReady }
+    var isDataValid: Bool { extras.sessionState.isDataValid }
+    var sessionState: BLESessionState { extras.sessionState }
     var connectedName: String? { extras.connectedName }
     var statusText: String { extras.statusText }
     var gearDisplayText: String { extras.gearDisplayText }

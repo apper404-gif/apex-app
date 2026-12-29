@@ -163,6 +163,48 @@ final class OBDManager: NSObject, ObservableObject {
     @Published private(set) var connState: ConnState = .disconnected {
         didSet { if oldValue != connState { log("OBD状态 \(oldValue.rawValue) → \(connState.rawValue)") } }
     }
+    /// R2.2 四层状态机（单一事实源）；connState 仅为旧日志口径的派生映射
+    private var machine = BLESessionMachine()
+    @Published private(set) var sessionState: BLESessionState = .disconnected
+    @Published private(set) var vehicleDataState: VehicleDataState = .unavailable
+    private var reconnectWork: DispatchWorkItem?
+    private var connectTimeoutWork: DispatchWorkItem?
+    private var scanTimeoutWork: DispatchWorkItem?
+    private var writeCharOwnerID: UUID?
+    private var notifyCharOwnerID: UUID?
+    private var ad20WriteCharOwnerID: UUID?
+    private func syncMachine() {
+        sessionState = machine.state
+        vehicleDataState = machine.dataState
+        switch machine.state {
+        case .disconnected, .scanning, .connecting, .reconnecting, .failed:
+            connState = .disconnected
+        case .bleConnected, .discoveringServices, .subscribingNotifications:
+            connState = .bluetoothConnected
+        case .initializingOBD:
+            connState = .initializing
+        case .sessionReady:
+            connState = machine.dataState == .stale ? .waitingForEngine : .connected
+        case .receivingData:
+            connState = .readingData
+        case .dataValid:
+            connState = .connected
+        }
+    }
+    @discardableResult
+    private func transitionSession(to next: BLESessionState, peripheral: CBPeripheral? = nil) -> Bool {
+        let ok = machine.transition(to: next, peripheralID: peripheral?.identifier,
+                                    sessionID: machine.sessionID)
+        if ok { syncMachine() }
+        return ok
+    }
+    private func isCurrent(_ peripheral: CBPeripheral) -> Bool {
+        machine.accepts(peripheralID: peripheral.identifier)
+            && self.peripheral?.identifier == peripheral.identifier
+    }
+    var isBLEConnected: Bool { machine.state.isBLEConnected }
+    var isSessionReady: Bool { machine.state.isSessionReady }
+    var isDataValid: Bool { machine.state.isDataValid }
     private var recoveryAttempts = 0
     /// 自动重连退避：断开/失败后 2/5/10/20/30 秒递增，封顶 30 秒，连上清零
     private var autoReconnectAttempts = 0
@@ -421,7 +463,7 @@ final class OBDManager: NSObject, ObservableObject {
     }
     /// 去重：同一连接周期只报一次连、一次断，蓝牙抖动重复回调不重复触发
     private var connectionEventActive = false
-    var isConnected: Bool { connectedName != nil }
+    var isConnected: Bool { machine.state.isBLEConnected }
     private func notifyConnectionChange(_ connected: Bool) {
         if connected {
             guard !connectionEventActive else { return }
@@ -447,8 +489,8 @@ final class OBDManager: NSObject, ObservableObject {
     private let preferredNotify: [String] = ["FFF1", "FFE1", "FFF2", "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"]
 
     // 命令队列：串行发送，等 ">" 提示符或超时
-    private var queue: [(cmd: String, timeout: Double, done: (String) -> Void)] = []
-    private var current: (cmd: String, timeout: Double, done: (String) -> Void)?
+    private var queue: [(cmd: String, timeout: Double, sessionID: UUID, done: (String) -> Void)] = []
+    private var current: (cmd: String, timeout: Double, sessionID: UUID, done: (String) -> Void)?
     private var buffer = ""
     private var timeoutWork: DispatchWorkItem?
     private var pollTimer: Timer?
@@ -514,8 +556,8 @@ final class OBDManager: NSObject, ObservableObject {
     // AD20 私有协议状态
     private var ad20Seq: UInt8 = 0
     private var ad20WriteChar: CBCharacteristic?
-    private var ad20Queue: [(payload: [UInt8], timeout: Double, match: ([UInt8]) -> Bool, done: ([UInt8]?) -> Void)] = []
-    private var ad20Current: (payload: [UInt8], timeout: Double, match: ([UInt8]) -> Bool, done: ([UInt8]?) -> Void)?
+    private var ad20Queue: [(payload: [UInt8], timeout: Double, sessionID: UUID, match: ([UInt8]) -> Bool, done: ([UInt8]?) -> Void)] = []
+    private var ad20Current: (payload: [UInt8], timeout: Double, sessionID: UUID, match: ([UInt8]) -> Bool, done: ([UInt8]?) -> Void)?
     private var ad20TimeoutWork: DispatchWorkItem?
     private var ad20RxState = 0   // 0等55 1seq 2len 3payload 4checksum
     private var ad20RxSeq: UInt8 = 0
@@ -569,10 +611,12 @@ final class OBDManager: NSObject, ObservableObject {
 
     @objc private func appWillEnterForeground() {
         // 回前台检查通信：蓝牙连着但 ECU 失效（未初始化/数据过期）→ 自动恢复，不等手动断开
-        if isConnected, !initDone {
+        if isBLEConnected, !initDone, machine.probeToken == nil,
+           machine.state == .bleConnected || machine.state == .failed {
+            // 探测/初始化进行中不重复启动（R2.2）；仅无探测任务时恢复
             log("回前台发现蓝牙已连但 ECU 未初始化，触发自动恢复")
-            connState = .recovering
-            if ad20Mode { ad20ProbeProtocol(0) } else { initializeELM() }
+            machine.resetProtocolSwitches()
+            if ad20Mode { startAD20() } else if isAD20Device() { startAD20() } else { startProbe() }
         } else if isConnected, initDone, let last = lastEcuDataAt, Date().timeIntervalSince(last) > 15 {
             log("回前台发现 ECU 数据过期\(Int(Date().timeIntervalSince(last)))秒，检查轮询")
             startPolling()
@@ -597,17 +641,25 @@ final class OBDManager: NSObject, ObservableObject {
     /// 自动连接：retrieve 已记忆设备并发起 pending connect，
     /// OBD 未通电时连接请求由系统挂起，通电广播后自动连上。
     private func scheduleAutoReconnect() {
-        let delays: [Double] = [2, 5, 10, 20, 30]
-        let delay = delays[min(autoReconnectAttempts, delays.count - 1)]
-        autoReconnectAttempts += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.tryAutoConnect()
+        reconnectWork?.cancel()
+        guard let delay = machine.nextReconnectDelay() else {
+            statusText = "自动重连已停止，请手动扫描连接"
+            syncMachine()
+            return
         }
+        autoReconnectAttempts = machine.reconnectAttempts
+        syncMachine()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.manualDisconnect, !self.isBLEConnected else { return }
+            self.tryAutoConnect()
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func tryAutoConnect() {
         guard !manualDisconnect, connectedName == nil, !pendingAutoConnect,
-              central.state == .poweredOn else { return }
+              machine.sessionID == nil, central.state == .poweredOn else { return }
         guard let savedID = savedDeviceID else {
             // 没记住设备：自动扫描，扫到疑似 OBD（AD20 等）自动连接并记住
             if !scanning { startScan(auto: true) }
@@ -618,8 +670,10 @@ final class OBDManager: NSObject, ObservableObject {
             return
         }
         stopScan()
+        reconnectWork?.cancel(); reconnectWork = nil
         peripheral = p
         p.delegate = self
+        _ = machine.beginConnection(peripheralID: p.identifier); syncMachine()
         pendingAutoConnect = true
         statusText = "等待 OBD 通电自动连接（上车启动后自动连）"
         central.connect(p, options: [
@@ -632,6 +686,8 @@ final class OBDManager: NSObject, ObservableObject {
     /// 手动断开后恢复自动连接意图并立即尝试
     func resumeAutoConnect() {
         manualDisconnect = false
+        machine.setManualDisconnect(false)
+        machine.resetReconnect()
         tryAutoConnect()
     }
 
@@ -640,12 +696,14 @@ final class OBDManager: NSObject, ObservableObject {
     @discardableResult
     func connectFromShortcut() -> String {
         if let name = connectedName {
-            return "OBD 已连接：\(name)"
+            return "OBD \(name)：\(statusText)"
         }
         guard savedDeviceID != nil else {
             return "还没记住 OBD 设备，请先打开 APEX 在「我的 → 蓝牙 OBD」手动连接一次"
         }
         manualDisconnect = false
+        machine.setManualDisconnect(false)
+        machine.resetReconnect()
         tryAutoConnect()
         if pendingAutoConnect {
             return "已开始自动连接 OBD，上车通电后自动连上"
@@ -671,7 +729,13 @@ final class OBDManager: NSObject, ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.savedDeviceIDKey)
         UserDefaults.standard.removeObject(forKey: Self.savedDeviceNameKey)
         manualDisconnect = true
+        machine.setManualDisconnect(true)
+        reconnectWork?.cancel(); reconnectWork = nil
+        connectTimeoutWork?.cancel(); connectTimeoutWork = nil
         pendingAutoConnect = false
+        cancelQueuedCommands()
+        machine.disconnect(manual: true, willReconnect: false); syncMachine()
+        connectedName = nil
         if let p = peripheral { central.cancelPeripheralConnection(p) }
         statusText = "已忘记设备，不再自动连接"
     }
@@ -683,6 +747,8 @@ final class OBDManager: NSObject, ObservableObject {
             statusText = "蓝牙未开启或未授权，去设置里打开蓝牙并允许 APEX 使用"
             return
         }
+        guard machine.sessionID == nil else { return }
+        _ = machine.startScanning(); syncMachine()
         devices = []
         discovered = [:]
         scanning = true
@@ -690,44 +756,91 @@ final class OBDManager: NSObject, ObservableObject {
         // 不限服务扫描：部分万车宝不广播服务 UUID，按名称识别
         central.scanForPeripherals(withServices: nil,
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+        scanTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             guard let self, self.scanning else { return }
             self.stopScan()
             if self.devices.isEmpty { self.statusText = "没扫到设备，确认 OBD 已插好通电再扫" }
         }
+        scanTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
     func stopScan() {
         scanning = false
+        scanTimeoutWork?.cancel(); scanTimeoutWork = nil
+        machine.stopScanning(); syncMachine()
         central.stopScan()
     }
 
     func connect(_ device: OBDDevice) {
         guard let p = discovered[device.id] else { return }
         manualDisconnect = false
+        machine.setManualDisconnect(false)
+        machine.resetReconnect()
+        reconnectWork?.cancel(); reconnectWork = nil
         pendingAutoConnect = false
+        cancelQueuedCommands()
         if let old = peripheral, old.identifier != device.id {
             central.cancelPeripheralConnection(old)
         }
         stopScan()
         peripheral = p
         p.delegate = self
+        let sid = machine.beginConnection(peripheralID: p.identifier); syncMachine()
         statusText = "连接 \(device.name)…"
         central.connect(p, options: nil)
+        connectTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.machine.sessionID == sid,
+                  self.machine.state == .connecting else { return }
+            self.log("连接超时，取消本次连接")
+            self.central.cancelPeripheralConnection(p)
+            self.machine.fail(); self.syncMachine()
+            self.statusText = "连接失败：超时，请确认 OBD 通电后重试"
+        }
+        connectTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
     /// 手动断开：取消自动重连意图，本次运行不再自动连接
     /// （重启 App 或点「恢复自动连接」后恢复）
     func disconnect() {
         manualDisconnect = true
+        machine.setManualDisconnect(true)
+        reconnectWork?.cancel(); reconnectWork = nil
+        connectTimeoutWork?.cancel(); connectTimeoutWork = nil
         pendingAutoConnect = false
+        cancelQueuedCommands()
+        pollTimer?.invalidate(); pollTimer = nil
+        initDone = false; elmReady = false; probing = false
+        machine.disconnect(manual: true, willReconnect: false); syncMachine()
+        connectedName = nil
         if let p = peripheral { central.cancelPeripheralConnection(p) }
         statusText = "已手动断开，本次不再自动连接（重启 App 或恢复自动连接后恢复）"
     }
 
     // MARK: 命令发送
+    /// 取消当前/排队指令并回调空结果释放调用链；旧 Session 指令绝不带入新连接
+    private func cancelQueuedCommands() {
+        timeoutWork?.cancel(); timeoutWork = nil
+        ad20TimeoutWork?.cancel(); ad20TimeoutWork = nil
+        let elm = ([current].compactMap { $0 } + queue)
+        queue = []; current = nil; buffer = ""
+        let ad20 = ([ad20Current].compactMap { $0 } + ad20Queue)
+        ad20Queue = []; ad20Current = nil
+        elm.forEach { $0.done("") }
+        ad20.forEach { $0.done(nil) }
+    }
     private func send(_ cmd: String, timeout: Double = 3, done: @escaping (String) -> Void = { _ in }) {
-        queue.append((cmd, timeout, done))
+        guard let sid = machine.sessionID, let pid = machine.peripheralID,
+              machine.canWrite(peripheralID: pid, sessionID: sid,
+                               characteristicBelongsToPeripheral: writeCharOwnerID == pid) else {
+            log("发送被拒（Session/状态不允许）：\(cmd)")
+            done("")
+            return
+        }
+        queue.append((cmd, timeout, sid, done))
         pump()
     }
 
@@ -740,7 +853,7 @@ final class OBDManager: NSObject, ObservableObject {
             }
             return
         }
-        guard connectedName != nil, writeChar != nil else { log("手动发送 \(cmd)：未连接或无写特征"); return }
+        guard isSessionReady, writeChar != nil else { log("手动发送 \(cmd)：会话未就绪或无写特征"); return }
         send(cmd, timeout: 5) { [weak self] r in
             self?.log("手动 \(cmd) 完成，响应 \(r.isEmpty ? "（空/超时）" : Self.printable(Data(r.utf8)))")
         }
@@ -748,17 +861,26 @@ final class OBDManager: NSObject, ObservableObject {
 
     /// 诊断页重新逐对探测写/通知特征
     func reprobe() {
-        guard connectedName != nil else { log("重新探测：未连接"); return }
+        guard isBLEConnected, machine.probeToken == nil else { log("重新探测：未连接或探测进行中"); return }
         pollTimer?.invalidate(); pollTimer = nil
         initDone = false; elmReady = false
-        queue = []; current = nil; timeoutWork?.cancel()
-        ad20Queue = []; ad20Current = nil; ad20TimeoutWork?.cancel()
+        machine.resetProtocolSwitches()
+        cancelQueuedCommands()
+        transitionSession(to: .initializingOBD)
         if isAD20Device() { startAD20() } else { startProbe() }
     }
 
     private func pump() {
-        guard current == nil, let next = queue.first,
-              let p = peripheral, let wc = writeChar else { return }
+        guard current == nil, let next = queue.first else { return }
+        guard let p = peripheral, let wc = writeChar, p.state == .connected,
+              machine.canWrite(peripheralID: p.identifier, sessionID: next.sessionID,
+                               characteristicBelongsToPeripheral: writeCharOwnerID == p.identifier) else {
+            queue.removeFirst()
+            log("丢弃失效 Session 排队指令：\(next.cmd)")
+            next.done("")
+            pump()
+            return
+        }
         queue.removeFirst()
         current = next
         buffer = ""
@@ -777,7 +899,7 @@ final class OBDManager: NSObject, ObservableObject {
             offset = end
         }
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.current?.sessionID == next.sessionID else { return }
             self.log("命令 \(next.cmd) 超时（\(next.timeout)s），已收：\(self.buffer.isEmpty ? "（空）" : Self.printable(Data(self.buffer.utf8)))")
             self.finishCurrent()
         }
@@ -789,7 +911,7 @@ final class OBDManager: NSObject, ObservableObject {
         timeoutWork?.cancel()
         guard let cur = current else { return }
         current = nil
-        if !buffer.isEmpty { lastDataAt = Date() }
+        if !buffer.isEmpty { lastDataAt = Date(); _ = machine.markDataReceived(valid: false); syncMachine() }
         cur.done(buffer)
         buffer = ""
         pump()
@@ -803,6 +925,11 @@ final class OBDManager: NSObject, ObservableObject {
     }
 
     private func startProbe() {
+        guard let sid = machine.sessionID, let token = machine.beginProbe(sessionID: sid) else {
+            log("ELM 探测未启动：无 Session 或已有探测任务")
+            return
+        }
+        transitionSession(to: .initializingOBD)
         let writes = allChars.filter {
             !isStandardService($0.service) &&
             ($0.char.properties.contains(.write) || $0.char.properties.contains(.writeWithoutResponse))
@@ -831,7 +958,9 @@ final class OBDManager: NSObject, ObservableObject {
         probePairs = Array(pairs.prefix(8)).map { (write: $0.w, notify: $0.n) }
         log("探测候选：写特征 \(writes.count) 个、通知特征 \(notifies.count) 个、组合 \(probePairs.count) 对")
         guard !probePairs.isEmpty else {
-            statusText = "已连接，但没找到可写/可通知特征（看 OBD 诊断日志）"
+            machine.endProbe(token: token)
+            machine.fail(); syncMachine()
+            statusText = "连接失败：没找到可写/可通知特征（看 OBD 诊断日志）"
             log("无候选特征对，无法发命令")
             return
         }
@@ -846,27 +975,33 @@ final class OBDManager: NSObject, ObservableObject {
         guard probeIndex < probePairs.count else {
             probing = false
             elmReady = false
+            if let t = machine.probeToken { machine.endProbe(token: t) }
             log("全部 \(probePairs.count) 对特征 ATI 均无 ELM/OK 响应")
-            if ad20Chars() != nil {
+            if ad20Chars() != nil, machine.registerProtocolSwitch() {
                 log("ELM 无响应且存在 AD20 特征（写0004/通知0003），切换 AD20 私有协议")
                 startAD20()
             } else {
-                statusText = "已连接，但未探测到 ELM327 响应（看 OBD 诊断日志）"
+                machine.fail(); syncMachine()
+                statusText = "连接失败：未探测到 ELM327 响应（看 OBD 诊断日志）"
             }
             return
         }
         let pair = probePairs[probeIndex]
         writeChar = pair.write
         notifyChar = pair.notify
+        writeCharOwnerID = peripheral?.identifier
+        notifyCharOwnerID = peripheral?.identifier
         peripheral?.setNotifyValue(true, for: pair.notify)
         log("探测第 \(probeIndex + 1)/\(probePairs.count) 对：写 \(pair.write.uuid.uuidString) / 通知 \(pair.notify.uuid.uuidString)")
+        let probeSession = machine.sessionID
         send("ATI", timeout: 2.5) { [weak self] r in
-            guard let self, self.probing else { return }
+            guard let self, self.probing, self.machine.sessionID == probeSession else { return }
             let up = r.uppercased()
             // 私有二进制帧里也可能有 0x3E，不能只凭 ">" 判定 ELM
             let asciiText = r.unicodeScalars.allSatisfy { $0.value < 128 }
             if up.contains("ELM") || up.contains("OK") || (r.contains(">") && asciiText) {
                 self.probing = false
+                if let t = self.machine.probeToken { self.machine.endProbe(token: t) }
                 self.log("探测成功：响应 \(Self.printable(Data(r.utf8)))")
                 self.initializeELM()
             } else {
@@ -881,30 +1016,35 @@ final class OBDManager: NSObject, ObservableObject {
 
     // MARK: 初始化 + 轮询
     private func initializeELM() {
-        statusText = "初始化 OBD…"; connState = .initializing; log("OBD初始化开始")
+        guard let sid = machine.sessionID else { return }
+        transitionSession(to: .initializingOBD)
+        statusText = "正在初始化"; log("OBD初始化开始")
         let steps = ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0"]
         var answered = 0
         func run(_ i: Int) {
             guard i < steps.count else {
                 // 0100 触发 ECU 协议搜索（SEARCHING 可能较慢），确认真能读车
                 send("0100", timeout: 8) { [weak self] r in
-                    guard let self else { return }
+                    guard let self, self.machine.sessionID == sid else { return }
                     self.log("0100 响应：\(r.isEmpty ? "（空/超时）" : Self.printable(Data(r.utf8)))")
                     if answered == 0 && r.isEmpty {
                         self.elmReady = false
-                        self.statusText = "已连接，但 OBD 无响应（看 OBD 诊断日志）"
+                        self.machine.fail(); self.syncMachine()
+                        self.statusText = "连接失败：OBD 无响应（看 OBD 诊断日志）"
                         return
                     }
                     self.initDone = true
                     self.elmReady = true
                     self.pollFailCycles = 0
-                    self.statusText = "已连接 · 实时读取中"; self.connState = .connected; self.recoveryAttempts = 0; self.log("OBD初始化结束，ECU首次响应，轮询启动")
+                    self.transitionSession(to: .sessionReady)
+                    self.statusText = "设备就绪"; self.recoveryAttempts = 0; self.log("OBD初始化结束，会话就绪，轮询启动")
                     OpLogStore.log(.obd, "OBD 探测成功：ELM 实时读取中", result: "成功")
                     self.startPolling()
                 }
                 return
             }
-            send(steps[i], timeout: steps[i] == "ATZ" ? 4 : 2) { r in
+            send(steps[i], timeout: steps[i] == "ATZ" ? 4 : 2) { [weak self] r in
+                guard self?.machine.sessionID == sid else { return }
                 if !r.isEmpty { answered += 1 }
                 run(i + 1)
             }
@@ -954,11 +1094,11 @@ final class OBDManager: NSObject, ObservableObject {
     private func noteEcuData() {
         lastEcuDataAt = Date()
         if firstRpmAt == nil, (rpm ?? 0) > 0 { firstRpmAt = Date(); log("RPM首次有效数据 \(rpm ?? 0)"); readDTCs() }
-        if connState == .waitingForEngine || connState == .recovering { connState = .connected }
+        _ = machine.markDataReceived(valid: true); syncMachine()
         if ecuAsleep {
             ecuAsleep = false
             pollFailCycles = 0
-            statusText = ad20Mode ? "已连接 · 实时读取中（AD20）" : "已连接 · 实时读取中"
+            statusText = "实时数据正常"
             log("ECU 恢复响应，实时数据继续")
             OpLogStore.log(.obd, "ECU 恢复响应（重新打火），实时数据继续")
             notifyConnectionChange(true)
@@ -994,7 +1134,8 @@ final class OBDManager: NSObject, ObservableObject {
         ambientTempC = nil; intakePressureKPa = nil
         fuelRateLph = nil; lastFuelRate = nil; lastFuelRateAt = nil
         paramSampleAt = [:]
-        statusText = "已连接，ECU 暂无响应（通信状态未知，自动恢复中）"; connState = .waitingForEngine
+        _ = machine.checkDataTimeout(now: Date(), threshold: 0); syncMachine()
+        statusText = "数据中断"
         // 断开记录链：保活停、发动机实时层清、停车/异常记录、灵动岛中断后结束。
         // 蓝牙本身未断（connectedName 保留），轮询继续，打火数据回来自动恢复。
         notifyConnectionChange(false)
@@ -1626,8 +1767,17 @@ extension OBDManager: CBCentralManagerDelegate {
             tryAutoConnect()
         } else if central.state == .unauthorized {
             statusText = "蓝牙权限未允许，去设置 → APEX 打开蓝牙"
+        } else if central.state == .unauthorized {
+            // 权限变化：失效当前 Session，不再发送
+            cancelQueuedCommands()
+            machine.disconnect(manual: false, willReconnect: false); syncMachine()
+            connectedName = nil
         } else if central.state == .poweredOff {
             pendingAutoConnect = false
+            reconnectWork?.cancel(); reconnectWork = nil
+            cancelQueuedCommands()
+            machine.disconnect(manual: false, willReconnect: false); syncMachine()
+            connectedName = nil
             statusText = "蓝牙已关闭"
         }
     }
@@ -1639,8 +1789,10 @@ extension OBDManager: CBCentralManagerDelegate {
         peripheral = p
         p.delegate = self
         if p.state == .connected {
+            _ = machine.restoreConnected(peripheralID: p.identifier); syncMachine()
             connectedName = p.name ?? savedDeviceName ?? "OBD"
-            statusText = "已连接，查找服务…"; connState = .bluetoothConnected; log("蓝牙连接时间 \(Date())")
+            statusText = "蓝牙已连接"; log("蓝牙连接时间 \(Date())")
+            transitionSession(to: .discoveringServices, peripheral: p)
             p.discoverServices(nil)
             notifyConnectionChange(true)
         } else if !manualDisconnect, savedDeviceID != nil {
@@ -1654,7 +1806,7 @@ extension OBDManager: CBCentralManagerDelegate {
         let name = peripheral.name
             ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String
             ?? ""
-        guard !name.isEmpty else { return }
+        guard !name.isEmpty, scanning, machine.sessionID == nil else { return }
         discovered[peripheral.identifier] = peripheral
         let device = OBDDevice(id: peripheral.identifier, name: name, rssi: RSSI.intValue)
         if let idx = devices.firstIndex(where: { $0.id == device.id }) {
@@ -1671,19 +1823,28 @@ extension OBDManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard isCurrent(peripheral) else {
+            log("忽略旧设备连接回调：\(peripheral.name ?? peripheral.identifier.uuidString)")
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        connectTimeoutWork?.cancel(); connectTimeoutWork = nil
+        reconnectWork?.cancel(); reconnectWork = nil
         pendingAutoConnect = false
         autoReconnectAttempts = 0
+        machine.resetReconnect()
+        transitionSession(to: .bleConnected, peripheral: peripheral)
         connectedName = peripheral.name ?? savedDeviceName ?? "OBD"
         // 记住设备，以后上车自动连接
         savedDeviceID = peripheral.identifier
         savedDeviceName = connectedName
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.savedDeviceIDKey)
         UserDefaults.standard.set(connectedName, forKey: Self.savedDeviceNameKey)
-        statusText = "已连接，查找服务…"; connState = .bluetoothConnected; log("蓝牙连接时间 \(Date())")
+        statusText = "蓝牙已连接"; log("蓝牙连接时间 \(Date())")
         allChars = []; gattSummary = []
         elmReady = false; initDone = false; probing = false
         ad20Mode = false; ad20DeviceInfoOK = false; ad20ProtocolIndex = -1; ad20Seq = 0
-        ad20Queue = []; ad20Current = nil; ad20RxState = 0; ad20RxEscape = false
+        ad20RxState = 0; ad20RxEscape = false
         fuelPercent = nil; rpm = nil; speedKmh = nil; coolantC = nil; voltage = nil
         paramSampleAt = [:]
         lastEcuDataAt = nil; ecuAsleep = false; pollFailCycles = 0
@@ -1712,29 +1873,35 @@ extension OBDManager: CBCentralManagerDelegate {
         pendingDTCChecked = false; permanentDTCHistory = []; permanentDTCLastSuccessAt = nil
         diagnosticModes = [:]
         diagnosticStatus = nil
-        buffer = ""; ad20Queue.removeAll(); ad20Current = nil; queue.removeAll(); current = nil
+        cancelQueuedCommands()
         log("蓝牙连接成功 \(Date())，已清旧缓冲区/请求队列，开始发现服务")
         OpLogStore.log(.obd, "OBD 已连接 \(connectedName ?? "?")，开始探测")
+        transitionSession(to: .discoveringServices, peripheral: peripheral)
         peripheral.discoverServices(nil)
         notifyConnectionChange(true)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard isCurrent(peripheral) else { log("忽略旧设备连接失败回调"); return }
+        connectTimeoutWork?.cancel(); connectTimeoutWork = nil
+        cancelQueuedCommands()
         connectedName = nil
         pendingAutoConnect = false
+        machine.disconnect(manual: manualDisconnect, willReconnect: !manualDisconnect && savedDeviceID != nil)
+        syncMachine()
         if !manualDisconnect, savedDeviceID != nil {
-            statusText = "等待 OBD 通电自动连接（上车启动后自动连）"
+            statusText = "重新连接中"
             scheduleAutoReconnect()
         } else {
+            machine.fail(); syncMachine()
             statusText = "连接失败：\(error?.localizedDescription ?? "未知错误")"
         }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        // 切换设备时旧设备断开不算真断开，不触发自动刷新
-        if self.peripheral?.identifier == peripheral.identifier {
-            notifyConnectionChange(false)
-        }
+        // 旧设备断开绝不清除新连接（R2.2）
+        guard isCurrent(peripheral) else { log("忽略旧设备断开回调"); return }
+        notifyConnectionChange(false)
         // 断开时记录结束油量快照
         if let pct = fuelPercent, snapshotTakenOnConnect {
             OBDSnapshotStore.shared.add(fuelPercent: pct,
@@ -1749,21 +1916,23 @@ extension OBDManager: CBCentralManagerDelegate {
         sessionActive = false; lastSessionSpeedAt = nil; lastSessionSpeedKmh = nil
         pollTimer?.invalidate()
         pollTimer = nil
-        initDone = false; connState = .disconnected; recoveryAttempts = 0; firstRpmAt = nil
+        initDone = false; recoveryAttempts = 0; firstRpmAt = nil
         elmReady = false
         probing = false
-        timeoutWork?.cancel()
+        clearingDTCs = false
+        cancelQueuedCommands()
+        machine.disconnect(manual: manualDisconnect,
+                           willReconnect: !manualDisconnect && savedDeviceID != nil)
+        syncMachine()
         log("已断开\(error.map { "：\($0.localizedDescription)" } ?? "")")
         OpLogStore.log(.obd, "OBD 已断开\(error.map { "：\($0.localizedDescription)" } ?? "")")
         snapshotTakenOnConnect = false
         lastPeriodicSnapshotAt = nil
         connectedName = nil
-        writeChar = nil
-        notifyChar = nil
-        queue = []
-        current = nil
-        ad20Mode = false; ad20Queue = []; ad20Current = nil
-        ad20TimeoutWork?.cancel(); ad20RxState = 0; ad20RxEscape = false
+        writeChar = nil; notifyChar = nil
+        writeCharOwnerID = nil; notifyCharOwnerID = nil; ad20WriteCharOwnerID = nil
+        ad20Mode = false
+        ad20RxState = 0; ad20RxEscape = false
         pendingAutoConnect = false
         if savedDeviceID == nil {
             statusText = manualDisconnect ? "已忘记设备，不再自动连接" : "已断开"
@@ -1771,7 +1940,7 @@ extension OBDManager: CBCentralManagerDelegate {
             statusText = "已手动断开，本次不再自动连接（重启 App 或恢复自动连接后恢复）"
         } else if savedDeviceID != nil {
             // 熄火断电等非手动断开：重新挂 pending connect，下次上车通电自动重连
-            statusText = "等待 OBD 通电自动连接（上车启动后自动连）"
+            statusText = "重新连接中"
             scheduleAutoReconnect()
         } else {
             statusText = "已断开"
@@ -1781,9 +1950,11 @@ extension OBDManager: CBCentralManagerDelegate {
 
 extension OBDManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard isCurrent(peripheral) else { log("忽略旧设备服务发现回调"); return }
         if let error { log("发现服务失败：\(error.localizedDescription)") }
         guard let services = peripheral.services, !services.isEmpty else {
-            statusText = "没找到蓝牙服务，这个 OBD 可能不是 BLE 版"
+            machine.fail(); syncMachine()
+            statusText = "连接失败：没找到蓝牙服务，这个 OBD 可能不是 BLE 版"
             log("无服务")
             return
         }
@@ -1798,6 +1969,7 @@ extension OBDManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard isCurrent(peripheral) else { log("忽略旧设备特征发现回调"); return }
         if let error { log("服务 \(service.uuid.uuidString) 发现特征失败：\(error.localizedDescription)") }
         for c in service.characteristics ?? [] {
             allChars.append((service.uuid, c))
@@ -1811,7 +1983,8 @@ extension OBDManager: CBPeripheralDelegate {
             }
         }
         pendingServiceCount -= 1
-        if pendingServiceCount <= 0, connectedName != nil, !initDone, !probing, !ad20Mode {
+        if pendingServiceCount <= 0, isBLEConnected, !initDone, machine.probeToken == nil {
+            transitionSession(to: .subscribingNotifications, peripheral: peripheral)
             log("服务发现完成 \(Date())：共 \(allChars.count) 个特征")
             if isAD20Device() {
                 log("识别为 AD20 设备，优先走私有协议（写 6E400004 / 通知 6E400003）")
@@ -1823,16 +1996,30 @@ extension OBDManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard isCurrent(peripheral) else { return }
         log("通知订阅 \(characteristic.uuid.uuidString) isNotifying=\(characteristic.isNotifying)\(error.map { " 错误：\($0.localizedDescription)" } ?? "")")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard isCurrent(peripheral) else { return }
         if let error {
             log("写入失败 \(characteristic.uuid.uuidString)：\(error.localizedDescription)")
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard isCurrent(peripheral) else { return }
+        // 通知来源校验：只接受当前预期数据通道，未知特征不进解析器
+        let expectedUUID = ad20Mode
+            ? "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+            : notifyChar?.uuid.uuidString.uppercased()
+        guard machine.canAcceptNotification(
+                peripheralID: peripheral.identifier, sessionID: machine.sessionID,
+                characteristicMatchesExpected: expectedUUID != nil
+                    && characteristic.uuid.uuidString.uppercased() == expectedUUID) else {
+            log("忽略非预期通知特征：\(characteristic.uuid.uuidString)")
+            return
+        }
         if let error {
             log("RX 错误 \(characteristic.uuid.uuidString)：\(error.localizedDescription)")
             return
@@ -1955,7 +2142,8 @@ extension OBDManager {
             log("AD20 ACK 命令 \(String(format: "%02X%02X", payload[2], payload[3])) 尾字节 \(String(format: "%02X", payload[4]))（01=成功 00=失败/拒绝）")
         }
         lastDataAt = Date()
-        if let cur = ad20Current, cur.match(payload) {
+        if let cur = ad20Current, cur.sessionID == machine.sessionID, cur.match(payload) {
+            _ = machine.markDataReceived(valid: false); syncMachine()
             ad20TimeoutWork?.cancel()
             ad20Current = nil
             cur.done(payload)
@@ -1970,14 +2158,30 @@ extension OBDManager {
     private func ad20Send(payload: [UInt8], timeout: Double,
                           match: @escaping ([UInt8]) -> Bool,
                           done: @escaping ([UInt8]?) -> Void) {
-        ad20Queue.append((payload, timeout, match, done))
+        guard let sid = machine.sessionID, let pid = machine.peripheralID,
+              machine.canWrite(peripheralID: pid, sessionID: sid,
+                               characteristicBelongsToPeripheral: ad20WriteCharOwnerID == pid) else {
+            log("AD20 发送被拒（Session/状态不允许）")
+            done(nil)
+            return
+        }
+        ad20Queue.append((payload, timeout, sid, match, done))
         ad20Pump()
     }
 
     private func ad20Pump() {
-        guard ad20Current == nil, !ad20Queue.isEmpty,
-              let p = peripheral, let wc = ad20WriteChar else { return }
-        let next = ad20Queue.removeFirst()
+        guard ad20Current == nil, !ad20Queue.isEmpty else { return }
+        let next = ad20Queue[0]
+        guard let p = peripheral, let wc = ad20WriteChar, p.state == .connected,
+              machine.canWrite(peripheralID: p.identifier, sessionID: next.sessionID,
+                               characteristicBelongsToPeripheral: ad20WriteCharOwnerID == p.identifier) else {
+            ad20Queue.removeFirst()
+            log("丢弃失效 Session 的 AD20 排队指令")
+            next.done(nil)
+            ad20Pump()
+            return
+        }
+        ad20Queue.removeFirst()
         ad20Current = next
         let frame = ad20Frame(payload: next.payload)
         log("AD20 TX帧 payload: \(Self.hex(Data(next.payload))) 帧: \(Self.hex(frame))")
@@ -1989,7 +2193,7 @@ extension OBDManager {
             offset = end
         }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let cur = self.ad20Current else { return }
+            guard let self, let cur = self.ad20Current, cur.sessionID == next.sessionID else { return }
             self.log("AD20 请求超时（\(cur.timeout)s）：\(Self.hex(Data(cur.payload)))")
             self.ad20Current = nil
             cur.done(nil)
@@ -2183,30 +2387,45 @@ extension OBDManager {
     func startAD20() {
         guard let chars = ad20Chars() else {
             log("AD20 启动失败：缺写0004/通知0003特征")
-            startProbe()
+            if machine.registerProtocolSwitch() { startProbe() }
+            else { machine.fail(); syncMachine(); statusText = "连接失败：协议探测次数已达上限" }
             return
         }
+        guard let sid = machine.sessionID, let token = machine.beginProbe(sessionID: sid) else {
+            log("AD20 探测未启动：无 Session 或已有探测任务")
+            return
+        }
+        transitionSession(to: .initializingOBD)
         ad20Mode = true
         ad20WriteChar = chars.write
         writeChar = chars.write
         notifyChar = chars.notify
+        ad20WriteCharOwnerID = peripheral?.identifier
+        writeCharOwnerID = peripheral?.identifier
+        notifyCharOwnerID = peripheral?.identifier
         peripheral?.setNotifyValue(true, for: chars.notify)
         ad20Seq = 0
         ad20RxState = 0; ad20RxEscape = false
-        ad20Queue = []; ad20Current = nil
         ad20ProtocolIndex = -1
-        statusText = "AD20 私有协议连接中，读设备信息…"
+        statusText = "正在初始化"
         log("AD20 驱动启动：写 \(chars.write.uuid.uuidString) 通知 \(chars.notify.uuid.uuidString)")
         let params: [UInt8] = [0x82, 0x81, 0x83, 0x84, 0x85, 0x86]
         var answered = 0
         func readNext(_ i: Int) {
             guard i < params.count else {
+                guard machine.sessionID == sid, machine.isProbeCurrent(token, sessionID: sid) else { return }
                 ad20DeviceInfoOK = answered > 0
                 if answered == 0 {
                     log("AD20 6002 全部无响应，通道未通，回退 ELM 探测")
                     ad20Mode = false
-                    statusText = "AD20 私有协议无响应，回退 ELM 探测…"
-                    startProbe()
+                    machine.endProbe(token: token)
+                    if machine.registerProtocolSwitch() {
+                        statusText = "正在初始化"
+                        startProbe()
+                    } else {
+                        machine.fail(); syncMachine()
+                        statusText = "连接失败：协议探测次数已达上限"
+                    }
                     return
                 }
                 log("AD20 设备信息读到 \(answered)/\(params.count) 项，开始协议自动探测")
@@ -2216,7 +2435,8 @@ extension OBDManager {
             }
             let param = params[i]
             ad20ReadInfo(param: param) { [weak self] data in
-                guard let self else { return }
+                guard let self, self.machine.sessionID == sid,
+                      self.machine.isProbeCurrent(token, sessionID: sid) else { return }
                 if let data {
                     answered += 1
                     let ascii = String(decoding: data, as: UTF8.self)
@@ -2236,28 +2456,40 @@ extension OBDManager {
             elmReady = false
             initDone = false
             ad20ProtocolIndex = -1
-            connState = .recovering; recoveryAttempts += 1
+            recoveryAttempts += 1
+            if let t = machine.probeToken { machine.endProbe(token: t) }
+            guard recoveryAttempts <= 3, let sid = machine.sessionID else {
+                machine.fail(); syncMachine()
+                statusText = "连接失败：ECU 无响应，探测次数已达上限（请断开后重新连接）"
+                log("AD20 全部协议无 ECU 响应且恢复次数达上限，停止重试")
+                return
+            }
             let delay = min(5 * Double(recoveryAttempts), 30)
-            statusText = "AD20 通道已通，ECU 暂无响应（通信状态未知，自动恢复第\(recoveryAttempts)次）"
+            statusText = "正在初始化"
             log("AD20 全部协议无 ECU 响应，自动恢复第\(recoveryAttempts)次，\(Int(delay))秒后重试")
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.isConnected, !self.initDone else { return }
+                guard let self, self.machine.sessionID == sid, self.isBLEConnected,
+                      !self.initDone, self.machine.probeToken == nil,
+                      let token = self.machine.beginProbe(sessionID: sid) else { return }
+                _ = token
+                self.transitionSession(to: .initializingOBD)
                 self.ad20ProbeProtocol(0)
             }
             return
         }
         let proto = Self.ad20Protocols[index]
+        let probeSession = machine.sessionID
         let begin = { [weak self] in
-            guard let self else { return }
+            guard let self, self.machine.sessionID == probeSession else { return }
             self.log("AD20 协议探测 \(index + 1)/\(Self.ad20Protocols.count)：\(proto.name)")
             self.statusText = "AD20 探测 ECU 协议：\(proto.name)…"
             self.ad20Config(proto) { [weak self] _ in
-                guard let self else { return }
+                guard let self, self.machine.sessionID == probeSession else { return }
                 // 官方 getEcuList：01 00 探针（CAN 非零协议配置后官方睡300ms，这里统一等0.3s）
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.machine.sessionID == probeSession else { return }
                     self.ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x00, timeout: 3) { [weak self] frame in
-                        guard let self else { return }
+                        guard let self, self.machine.sessionID == probeSession else { return }
                         guard let frame else {
                             self.log("AD20 \(proto.name) 无 ECU 响应，换下一种协议")
                             self.ad20ProbeProtocol(index + 1)
@@ -2268,7 +2500,9 @@ extension OBDManager {
                         self.initDone = true
                         self.elmReady = true
                         self.pollFailCycles = 0
-                        self.statusText = "已连接 · 实时读取中（AD20 \(proto.name)）"; self.connState = .connected; self.recoveryAttempts = 0; self.log("OBD初始化结束，ECU首次响应，轮询启动")
+                        if let t = self.machine.probeToken { self.machine.endProbe(token: t) }
+                        self.transitionSession(to: .sessionReady)
+                        self.statusText = "设备就绪"; self.recoveryAttempts = 0; self.log("OBD初始化结束，会话就绪，轮询启动")
                         OpLogStore.log(.obd, "OBD 探测成功：AD20 \(proto.name)，实时读取中", result: "成功")
                         self.ad20EnablePeriod(proto)
                         self.startPolling()

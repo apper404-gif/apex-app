@@ -683,7 +683,7 @@ struct MineView: View {
                         }
                     }
                 }
-                menuRow("OBD 设备", obd.isConnected ? "\(obd.connectedName ?? "OBD") · 已连接" : obd.statusText) {
+                menuRow("OBD 设备", obd.isDataValid ? "\(obd.connectedName ?? "OBD") · 实时数据正常" : obd.statusText) {
                     showOBD = true
                 }
                 trailCard

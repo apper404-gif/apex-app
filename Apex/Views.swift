@@ -134,14 +134,14 @@ struct HomeView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
                                 HStack(spacing: 6) {
-                                    Circle().fill(obd.isConnected ? DT.accent : DT.textAux)
+                                    Circle().fill(obd.isDataValid ? DT.accent : DT.textAux)
                                         .frame(width: 9, height: 9)
-                                    Text(obd.isConnected ? "\(obd.connectedName ?? "OBD") 已连接" : obd.statusText)
+                                    Text(obd.isDataValid ? "\(obd.connectedName ?? "OBD") · 实时数据正常" : obd.statusText)
                                         .font(.caption).bold()
-                                        .foregroundColor(obd.isConnected ? .black : DT.textSub)
+                                        .foregroundColor(obd.isDataValid ? .black : DT.textSub)
                                 }
                                 .padding(.horizontal, 10).padding(.vertical, 5)
-                                .background(obd.isConnected ? DT.accent : Color.white.opacity(0.08),
+                                .background(obd.isDataValid ? DT.accent : Color.white.opacity(0.08),
                                             in: Capsule())
                                 Spacer()
                                 Text(obd.gearDisplayText)
@@ -460,12 +460,12 @@ struct DiagnosticsView: View {
                             }
                             Spacer()
                             Button("重新扫描") {
-                                if obd.isConnected { OBDManager.shared.readDTCs() }
+                                if obd.isSessionReady { OBDManager.shared.readDTCs() }
                             }
                             .font(.caption).bold().foregroundColor(.black)
                             .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(obd.isConnected ? DT.accent : DT.textAux, in: Capsule())
-                            .disabled(!obd.isConnected)
+                            .background(obd.isSessionReady ? DT.accent : DT.textAux, in: Capsule())
+                            .disabled(!obd.isSessionReady)
                         }
                     }
                     modeRow("当前故障码 Mode 03", obd.storedDTCs, obd.dtcChecked, DT.accent)
