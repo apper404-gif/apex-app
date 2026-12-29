@@ -6,6 +6,8 @@ import SwiftUI
 struct ApexApp: App {
     init() {
         TelemetryStore.shared.start()
+        TripAutoRefresh.shared.start() // 熄火转速归零延迟60秒自动刷新行程
+        OBDManager.shared.appDidBecomeActive() // 打开自动连接上次 AD20
     }
     var body: some Scene {
         WindowGroup {
@@ -16,6 +18,7 @@ struct ApexApp: App {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab: Int = {
         #if DEBUG
         if let v = ProcessInfo.processInfo.environment["SIM_TAB"],
@@ -38,5 +41,9 @@ struct ContentView: View {
                 .tabItem { Label("行程", systemImage: "map") }.tag(4)
         }
         .tint(DT.accent)
+        .onChange(of: scenePhase) { _, phase in
+            // 回前台检查：未连接自动重连，已连接检查 ECU 数据是否过期
+            if phase == .active { OBDManager.shared.appDidBecomeActive() }
+        }
     }
 }

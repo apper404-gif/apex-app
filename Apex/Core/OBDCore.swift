@@ -164,6 +164,9 @@ final class OBDManager: NSObject, ObservableObject {
         didSet { if oldValue != connState { log("OBD状态 \(oldValue.rawValue) → \(connState.rawValue)") } }
     }
     private var recoveryAttempts = 0
+    /// 自动重连退避：断开/失败后 2/5/10/20/30 秒递增，封顶 30 秒，连上清零
+    private var autoReconnectAttempts = 0
+    private var autoScan = false
     private var firstRpmAt: Date?
     func setConnState(_ st: ConnState) { connState = st }
     /// 逐参数最后有效采样时刻（6.1 缺陷 A 修复）：key=TelemetryParameter rawValue。
@@ -593,10 +596,23 @@ final class OBDManager: NSObject, ObservableObject {
 
     /// 自动连接：retrieve 已记忆设备并发起 pending connect，
     /// OBD 未通电时连接请求由系统挂起，通电广播后自动连上。
+    private func scheduleAutoReconnect() {
+        let delays: [Double] = [2, 5, 10, 20, 30]
+        let delay = delays[min(autoReconnectAttempts, delays.count - 1)]
+        autoReconnectAttempts += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.tryAutoConnect()
+        }
+    }
+
     private func tryAutoConnect() {
-        guard let savedID = savedDeviceID, !manualDisconnect,
-              connectedName == nil, !pendingAutoConnect,
+        guard !manualDisconnect, connectedName == nil, !pendingAutoConnect,
               central.state == .poweredOn else { return }
+        guard let savedID = savedDeviceID else {
+            // 没记住设备：自动扫描，扫到疑似 OBD（AD20 等）自动连接并记住
+            if !scanning { startScan(auto: true) }
+            return
+        }
         guard let p = central.retrievePeripherals(withIdentifiers: [savedID]).first else {
             statusText = "已记忆的 OBD 找不到了，请手动扫描连接一次"
             return
@@ -661,7 +677,8 @@ final class OBDManager: NSObject, ObservableObject {
     }
 
     // MARK: 扫描 / 连接
-    func startScan() {
+    func startScan(auto: Bool = false) {
+        autoScan = auto
         guard central.state == .poweredOn else {
             statusText = "蓝牙未开启或未授权，去设置里打开蓝牙并允许 APEX 使用"
             return
@@ -1646,10 +1663,16 @@ extension OBDManager: CBCentralManagerDelegate {
             devices.append(device)
         }
         devices.sort { ($0.likelyOBD ? 0 : 1, -$0.rssi) < ($1.likelyOBD ? 0 : 1, -$1.rssi) }
+        if autoScan, savedDeviceID == nil, connectedName == nil, device.likelyOBD {
+            autoScan = false
+            log("自动扫描发现疑似 OBD \(device.name)，自动连接")
+            connect(device)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         pendingAutoConnect = false
+        autoReconnectAttempts = 0
         connectedName = peripheral.name ?? savedDeviceName ?? "OBD"
         // 记住设备，以后上车自动连接
         savedDeviceID = peripheral.identifier
@@ -1701,9 +1724,7 @@ extension OBDManager: CBCentralManagerDelegate {
         pendingAutoConnect = false
         if !manualDisconnect, savedDeviceID != nil {
             statusText = "等待 OBD 通电自动连接（上车启动后自动连）"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.tryAutoConnect()
-            }
+            scheduleAutoReconnect()
         } else {
             statusText = "连接失败：\(error?.localizedDescription ?? "未知错误")"
         }
@@ -1751,9 +1772,7 @@ extension OBDManager: CBCentralManagerDelegate {
         } else if savedDeviceID != nil {
             // 熄火断电等非手动断开：重新挂 pending connect，下次上车通电自动重连
             statusText = "等待 OBD 通电自动连接（上车启动后自动连）"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                self?.tryAutoConnect()
-            }
+            scheduleAutoReconnect()
         } else {
             statusText = "已断开"
         }

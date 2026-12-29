@@ -43,13 +43,7 @@ struct TripView: View {
             }
             .background(ApexBackground())
             .navigationBarHidden(true)
-            .onAppear {
-                reload()
-                // 打开行程页自动刷新：距上次成功 >10 分钟才刷，防频繁请求
-                if Date().timeIntervalSince1970 - lastSuccessAt > 600 {
-                    Task { await refreshTrail(auto: true) }
-                }
-            }
+            .onAppear { reload() }
             .refreshable {
                 await refreshTrail()
             }
@@ -85,8 +79,8 @@ struct TripView: View {
         }
     }
 
-    /// 刷新机制：手动按钮/下拉/打开页自动（>10分钟）共用；
-    /// 成功记更新时间，失败显示原因并保留旧数据（不清空列表）。
+    /// 刷新机制（老大定）：熄火转速归零延迟60秒自动刷（TripAutoRefresh）；
+    /// 手动按钮/下拉保留。成功记更新时间，失败显示原因并保留旧数据。
     @MainActor
     private func refreshTrail(auto: Bool = false) async {
         guard !migration.migrating else { return }
