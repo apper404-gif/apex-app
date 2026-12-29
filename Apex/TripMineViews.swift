@@ -20,8 +20,8 @@ struct TripView: View {
                         NavigationLink { TripDetailView(trip: t) } label: { latestCard(t) }
                             .buttonStyle(.plain)
                     }
-                    weekStats
                     totalStats
+                    weekStats
                     ForEach(trips.prefix(10)) { trip in
                         NavigationLink { TripDetailView(trip: trip) } label: { tripRow(trip) }
                             .buttonStyle(.plain)
