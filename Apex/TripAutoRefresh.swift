@@ -34,6 +34,8 @@ final class TripAutoRefresh: ObservableObject {
             pendingTask = nil
         } else if rpm == 0, engineWasRunning {
             engineWasRunning = false // 一次熄火只触发一次
+            // 停车记录（老大定）：以熄火为准，立即记 GPS 位置+时间
+            Task { @MainActor in ParkingStore.shared.recordOnEngineOff() }
             pendingTask?.cancel()
             pendingTask = Task { [weak self] in
                 // 后台保活断言：熄火时 App 多在后台（CarPlay 意图唤醒连接），

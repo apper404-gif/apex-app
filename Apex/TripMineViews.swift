@@ -662,6 +662,8 @@ struct MineView: View {
     @AppStorage("apex.trailLastSuccessAt") private var lastSuccessAt: Double = 0
     @State private var showTrailLogin = false
     @State private var showOBD = false
+    @State private var showParking = false
+    @ObservedObject private var parking = ParkingStore.shared
     @AppStorage("apex.vehicleName") private var vehicleName = "凯迪拉克 CT5"
     @AppStorage("apex.vehiclePlate") private var vehiclePlate = ""
 
@@ -685,6 +687,9 @@ struct MineView: View {
                     showOBD = true
                 }
                 trailCard
+                menuRow("停车记录", parkingSubtitle) {
+                    showParking = true
+                }
                 GlassCard(radius: 24) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("数据与隐私").foregroundColor(.white).bold()
@@ -706,7 +711,15 @@ struct MineView: View {
         .navigationBarHidden(true)
         .sheet(isPresented: $showTrailLogin) { TrailLoginView() }
         .sheet(isPresented: $showOBD) { NavigationStack { OBDConnectView() } }
+        .sheet(isPresented: $showParking) { NavigationStack { ParkingListView() } }
     }
+    private var parkingSubtitle: String {
+        if let last = parking.records.first {
+            return "最近 \(zhDate(last.date))\(last.address.map { " · \($0)" } ?? "")"
+        }
+        return "暂无记录 · 熄火自动记录"
+    }
+
     /// 安吉星行程数据（原行程页整块移入设置）：状态+刷新+更新凭据
     private var trailCard: some View {
         GlassCard {
