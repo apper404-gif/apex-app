@@ -4,37 +4,31 @@ import XCTest
 final class DataRefreshPolicyTests: XCTestCase {
     private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
 
-    func testFastTasksFirstAndOnlyOneSecondaryPerRound() {
+    func testGearFirstAndOnlyOneOtherRequestPerRound() {
         var scheduler = PollingScheduler()
         let selected = scheduler.select(now: t0, available: Set(PollingTask.allCases))
-        XCTAssertEqual(Array(selected.prefix(3)), [.gear, .engineRPM, .vehicleSpeed])
-        XCTAssertEqual(selected.count, 4)
-        XCTAssertEqual(selected.filter { $0.tier != .fast }.count,
-                       PollingScheduler.maxSecondaryPerRound)
+        XCTAssertEqual(selected, [.gear, .engineRPM])
+        XCTAssertEqual(selected.filter { $0.tier != .fast }.count, 0)
     }
 
-    func testSecondaryDoesNotStartInsideFastProtectionWindow() {
+    func testOtherRequestDoesNotStartInsideGearProtectionWindow() {
         var scheduler = PollingScheduler()
         _ = scheduler.select(now: t0, available: Set(PollingTask.allCases))
-        // 快字段在 t0+0.2 到期；t0+0.1 已进入 0.12 秒保护窗，不启动次要请求。
+        // 挡位在 t0+0.15 到期，保护窗 0.18 秒；到期前不启动其他请求。
         XCTAssertTrue(scheduler.select(now: t0.addingTimeInterval(0.1),
                                        available: Set(PollingTask.allCases)).isEmpty)
-        // t0+0.05 在保护窗外，可补一个次要请求，且不重复快字段。
-        var scheduler2 = PollingScheduler()
-        _ = scheduler2.select(now: t0, available: Set(PollingTask.allCases))
-        let between = scheduler2.select(now: t0.addingTimeInterval(0.05),
-                                        available: Set(PollingTask.allCases))
-        XCTAssertEqual(between.count, 1)
-        XCTAssertTrue(between.allSatisfy { $0.tier != .fast })
+        let next = scheduler.select(now: t0.addingTimeInterval(0.15),
+                                    available: Set(PollingTask.allCases))
+        XCTAssertEqual(next.first, .gear)
+        XCTAssertEqual(next.count, 2)
     }
 
-    func testGearIntervalAndTimeoutFitOneSecondTarget() {
-        XCTAssertEqual(PollingTask.gear.interval, 0.2, accuracy: 0.000_001)
-        XCTAssertLessThanOrEqual(PollingTask.gear.timeout, 0.45)
-        // 次要请求即使在保护窗外启动，超时对挡位的最坏额外延迟也受保护窗约束。
-        let worstSecondaryDelay = PollingTask.coolantTemperature.timeout
-            - PollingScheduler.fastProtectionWindow
-        XCTAssertLessThanOrEqual(worstSecondaryDelay + PollingTask.gear.timeout, 1.0)
+    func testGearIntervalAndTimeoutFitCompressedTarget() {
+        XCTAssertEqual(PollingTask.gear.interval, 0.15, accuracy: 0.000_001)
+        XCTAssertLessThanOrEqual(PollingTask.gear.timeout, 0.35)
+        // 每轮最多挡位 + 1 个其他请求；两者都超时时采样间隔约 0.85 秒。
+        XCTAssertLessThanOrEqual(PollingTask.coolantTemperature.timeout
+                                 + PollingTask.gear.timeout, 0.85)
     }
 
     func testFieldStaleThresholdsAreTiered() {
@@ -52,11 +46,11 @@ final class DataRefreshPolicyTests: XCTestCase {
 
     func testUnavailableTasksAreNeverSelected() {
         var scheduler = PollingScheduler()
-        let available: Set<PollingTask> = [.gear, .engineRPM, .vehicleSpeed, .coolantTemperature]
+        let available: Set<PollingTask> = [.gear, .coolantTemperature]
         let selected = scheduler.select(now: t0, available: available)
         XCTAssertFalse(selected.contains(.engineLoad))
         XCTAssertFalse(selected.contains(.acceleratorPedalD))
-        XCTAssertTrue(selected.contains(.coolantTemperature))
+        XCTAssertEqual(selected, [.gear, .coolantTemperature])
     }
 
     func testGearDisplayUsesSelectorThenActualAndNeverInfersPark() {

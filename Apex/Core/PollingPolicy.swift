@@ -48,12 +48,14 @@ enum PollingTask: String, CaseIterable {
     /// 目标启动周期。串行链路响应慢时实际周期会顺延，但优先级不被慢字段反超。
     var interval: TimeInterval {
         switch self {
-        case .gear, .engineRPM, .vehicleSpeed:
+        case .gear:
+            return 0.15
+        case .engineRPM, .vehicleSpeed:
             return 0.2
         case .throttle, .fuelRate:
-            return 0.5
+            return 0.4
         case .maf, .engineLoad, .acceleratorPedalD, .acceleratorPedalE:
-            return 1
+            return 0.8
         case .batteryVoltage, .coolantTemperature, .oilTemperature,
              .transmissionTemperature:
             return 2
@@ -66,16 +68,16 @@ enum PollingTask: String, CaseIterable {
         }
     }
 
-    /// 已知支持/已知来源时的请求超时上限。未知来源探测可在调用层放宽到 0.65 秒，
+    /// 已知支持/已知来源时的请求超时上限。未知来源探测可在调用层放宽到 0.5 秒，
     /// 但探测仍只占一个次要槽位或快槽位，不整批排队。
     var timeout: TimeInterval {
         switch tier {
         case .fast:
-            return self == .gear ? 0.45 : 0.5
+            return self == .gear ? 0.35 : 0.4
         case .medium:
-            return 0.6
+            return 0.45
         case .low, .probe:
-            return 0.65
+            return 0.5
         }
     }
 
@@ -129,11 +131,12 @@ enum PollingTask: String, CaseIterable {
 }
 
 struct PollingScheduler {
-    /// 下一快字段到期前 0.12 秒内不启动次要请求。
-    /// 次要请求最长 0.65 秒超时，因此它对挡位的额外延迟被限制在约 0.53 秒内，
-    /// 再加挡位自身 0.45 秒超时上限，仍以 1 秒为验收边界。
-    static let fastProtectionWindow: TimeInterval = 0.12
+    /// 挡位到期前 0.18 秒内不启动其他请求。
+    /// 每轮最多挡位 + 1 个其他请求；其他请求最长 0.5 秒、挡位最长 0.35 秒，
+    /// 两者都超时时挡位采样间隔上限约 0.85 秒，正常响应时目标 0.15-0.3 秒。
+    static let fastProtectionWindow: TimeInterval = 0.18
     static let maxSecondaryPerRound = 1
+    static let maxOtherPerGearRound = 1
 
     private(set) var lastStartedAt: [PollingTask: Date] = [:]
 
@@ -151,35 +154,34 @@ struct PollingScheduler {
     }
 
     /// 选择本轮要启动的任务并记录启动时刻。
-    /// 返回顺序即入队顺序：挡位、转速、车速、最多 1 个次要任务。
+    /// 挡位绝对优先：挡位到期时只带最多 1 个其他请求，避免转速、车速、
+    /// 次要参数三者串行排在下一次挡位前面。次要参数逾期达到 2 个周期时
+    /// 可抢占转速/车速的陪跑槽位，避免慢字段饿死。
     mutating func select(now: Date, available: Set<PollingTask>) -> [PollingTask] {
-        let fast = PollingTask.allCases
-            .filter { $0.tier == .fast && available.contains($0) && isDue($0, now: now) }
-            .sorted { $0.priority < $1.priority }
-
-        let secondary = available
-            .filter { $0.tier != .fast && isDue($0, now: now) }
-            .sorted { lhs, rhs in
-                let lRatio = overdueRatio(lhs, now: now)
-                let rRatio = overdueRatio(rhs, now: now)
-                if abs(lRatio - rRatio) > 0.000_001 { return lRatio > rRatio }
-                return lhs.priority < rhs.priority
-            }
+        let due = available.filter { isDue($0, now: now) }
+        let gearDue = available.contains(.gear) && isDue(.gear, now: now)
+        let others = due.filter { $0 != .gear }.sorted { lhs, rhs in
+            let lRatio = overdueRatio(lhs, now: now)
+            let rRatio = overdueRatio(rhs, now: now)
+            let lStarved = lhs.tier != .fast && lRatio >= 2
+            let rStarved = rhs.tier != .fast && rRatio >= 2
+            if lStarved != rStarved { return lStarved }
+            if lhs.tier == .fast, rhs.tier != .fast, !rStarved { return true }
+            if lhs.tier != .fast, rhs.tier == .fast, !lStarved { return false }
+            if abs(lRatio - rRatio) > 0.000_001 { return lRatio > rRatio }
+            return lhs.priority < rhs.priority
+        }
 
         var selected: [PollingTask]
-        if !fast.isEmpty {
-            selected = fast + Array(secondary.prefix(Self.maxSecondaryPerRound))
+        if gearDue {
+            selected = [.gear] + Array(others.prefix(Self.maxOtherPerGearRound))
         } else {
-            // 快字段未到期时，只在保护窗外补一个次要请求。
-            let nextFastDue = PollingTask.allCases
-                .filter { $0.tier == .fast && available.contains($0) }
-                .compactMap { dueDate(for: $0) }
-                .min()
-            if let nextFastDue,
-               nextFastDue.timeIntervalSince(now) <= Self.fastProtectionWindow {
+            if let gearDueDate = dueDate(for: .gear),
+               available.contains(.gear),
+               gearDueDate.timeIntervalSince(now) <= Self.fastProtectionWindow {
                 return []
             }
-            selected = Array(secondary.prefix(Self.maxSecondaryPerRound))
+            selected = Array(others.prefix(Self.maxOtherPerGearRound))
         }
 
         for task in selected {
