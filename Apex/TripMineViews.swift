@@ -4,8 +4,13 @@ import UIKit
 // MARK: - 05 行程（本地 GPS + 安吉星 trail 历史行程刷新预留）
 // 凭据只存手机 Keychain，行程只存手机本地 SQLite；工程与仓库内无任何凭据/行程数据。
 struct TripView: View {
+    /// 四卡统计范围：只切四卡，行程列表保持全部
+    enum StatsScope: String, CaseIterable {
+        case week = "本周", month = "本月", all = "全部"
+    }
     @ObservedObject private var migration = TripMigrationService.shared
     @State private var trips: [LocalTrip] = []
+    @State private var statsScope: StatsScope = .month
     @State private var showTrailLogin = false
     @State private var trailStatus = ""
     @AppStorage("apex.trailLastSuccessAt") private var lastSuccessAt: Double = 0
@@ -148,19 +153,58 @@ struct TripView: View {
         }
     }
 
-    /// 累计四卡（照截图）：合并去重后全部行程汇总；油耗/耗油无实测显 --，不估算
+    /// 四卡统计范围内的行程（按开始时间）
+    private var scopedTrips: [LocalTrip] {
+        let cal = Calendar.current
+        switch statsScope {
+        case .week:
+            return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .weekOfYear) }
+        case .month:
+            return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .month) }
+        case .all:
+            return trips
+        }
+    }
+
+    /// 分段切换：本周 / 本月 / 全部（默认本月）
+    private var statsScopePicker: some View {
+        HStack(spacing: 4) {
+            ForEach(StatsScope.allCases, id: \.self) { scope in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { statsScope = scope }
+                } label: {
+                    Text(scope.rawValue)
+                        .font(.subheadline).bold()
+                        .foregroundColor(statsScope == scope ? .black : DT.textSub)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(statsScope == scope ? DT.accent : Color.clear, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(Color.white.opacity(0.07), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 1)
+            .allowsHitTesting(false))
+    }
+
+    /// 累计四卡（照截图）：合并去重后按所选范围汇总；油耗/耗油无实测显 --，不估算
     private var totalStats: some View {
-        let totalKm = trips.reduce(0) { $0 + ($1.distanceKm ?? 0) }
-        let hasKm = trips.contains { $0.distanceKm != nil }
-        let totalSec = trips.reduce(0) { $0 + ($1.durationSec ?? 0) }
-        let hasDuration = trips.contains { $0.durationSec != nil }
-        let fuelTrips = trips.filter { $0.fuelConsumptionL != nil }
+        let scoped = scopedTrips
+        let totalKm = scoped.reduce(0) { $0 + ($1.distanceKm ?? 0) }
+        let hasKm = scoped.contains { $0.distanceKm != nil }
+        let totalSec = scoped.reduce(0) { $0 + ($1.durationSec ?? 0) }
+        let hasDuration = scoped.contains { $0.durationSec != nil }
+        let fuelTrips = scoped.filter { $0.fuelConsumptionL != nil }
         let totalFuel = fuelTrips.reduce(0) { $0 + ($1.fuelConsumptionL ?? 0) }
         let fuelKm = fuelTrips.reduce(0) { $0 + ($1.distanceKm ?? 0) }
         let avgText = (!fuelTrips.isEmpty && fuelKm > 0)
             ? String(format: "%.1f", totalFuel / fuelKm * 100) : "--"
         let fuelText = fuelTrips.isEmpty ? "--" : String(format: "%.1f", totalFuel)
         return VStack(spacing: DT.cardSpacing) {
+            statsScopePicker
             HStack(spacing: DT.cardSpacing) {
                 totalCard(icon: "road.lanes",
                           value: hasKm ? String(format: "%.0f", totalKm) : "--",
