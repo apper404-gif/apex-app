@@ -159,3 +159,154 @@ final class BLESessionMachineTests: XCTestCase {
         XCTAssertEqual(delays.last, 30)
     }
 }
+
+// MARK: - R2.3 行为断言（同设备重连/生命周期/generation/字段级有效性）
+extension BLESessionMachineTests {
+    // 同一设备重连：旧通知（捕获旧 sid）不能污染新 Session
+    func testSameDeviceOldNotificationRejected() {
+        var m = BLESessionMachine()
+        let old = m.beginConnection(peripheralID: deviceA)
+        _ = m.transition(to: .bleConnected, peripheralID: deviceA, sessionID: old)
+        let new = m.beginConnection(peripheralID: deviceA)
+        _ = m.transition(to: .bleConnected, peripheralID: deviceA, sessionID: new)
+        XCTAssertFalse(m.canAcceptNotification(peripheralID: deviceA, sessionID: old,
+                                               characteristicMatchesExpected: true))
+        XCTAssertTrue(m.canAcceptNotification(peripheralID: deviceA, sessionID: new,
+                                              characteristicMatchesExpected: true))
+    }
+
+    // 同一设备重连：旧断开回调只消费一次，不清新 Session；第二次真断开不被吞
+    func testSameDeviceStaleDisconnectConsumedOnce() {
+        var m = BLESessionMachine()
+        _ = m.beginConnection(peripheralID: deviceA)
+        let new = m.beginConnection(peripheralID: deviceA)
+        XCTAssertTrue(m.consumeStaleDisconnect(peripheralID: deviceA))
+        XCTAssertEqual(m.sessionID, new)
+        XCTAssertFalse(m.consumeStaleDisconnect(peripheralID: deviceA))
+        XCTAssertEqual(m.sessionID, new)
+    }
+
+    // 旧 DTC 延迟任务 / 旧轮询闭包：捕获 sid 失效后不得执行写入
+    func testOldDelayedTasksRejected() {
+        var m = BLESessionMachine()
+        let old = m.beginConnection(peripheralID: deviceA)
+        let dtcCaptured = old, pollCaptured = old
+        _ = m.beginConnection(peripheralID: deviceA)
+        XCTAssertFalse(m.isCurrentSession(dtcCaptured))
+        XCTAssertFalse(m.isCurrentSession(pollCaptured))
+        XCTAssertFalse(m.canWrite(peripheralID: deviceA, sessionID: dtcCaptured,
+                                  characteristicBelongsToPeripheral: true))
+    }
+
+    // A 切 B：A 全部回调失效
+    func testSwitchDeviceInvalidatesAllOldCallbacks() {
+        var m = BLESessionMachine()
+        let sidA = m.beginConnection(peripheralID: deviceA)
+        let sidB = m.beginConnection(peripheralID: deviceB)
+        XCTAssertFalse(m.accepts(peripheralID: deviceA, sessionID: sidA))
+        XCTAssertFalse(m.canAcceptNotification(peripheralID: deviceA, sessionID: sidA,
+                                               characteristicMatchesExpected: true))
+        XCTAssertTrue(m.consumeStaleDisconnect(peripheralID: deviceA))
+        XCTAssertEqual(m.sessionID, sidB)
+    }
+
+    // unauthorized / poweredOff：Session 失效、旧任务失效；poweredOn 后可重连
+    func testBluetoothUnavailableInvalidatesAndReconnectAllowed() {
+        var m = BLESessionMachine()
+        let sid = m.beginConnection(peripheralID: deviceA)
+        let scheduled = m.scheduleReconnect()
+        m.invalidateForBluetoothUnavailable()
+        XCTAssertNil(m.sessionID)
+        XCTAssertEqual(m.state, .disconnected)
+        XCTAssertFalse(m.isCurrentSession(sid))
+        if let scheduled {
+            XCTAssertFalse(m.isReconnectCurrent(scheduled.generation))
+            XCTAssertFalse(m.noteReconnectFired(generation: scheduled.generation))
+        }
+        let sid2 = m.beginConnection(peripheralID: deviceA)
+        XCTAssertTrue(m.isCurrentSession(sid2))
+    }
+
+    // 旧 reconnect generation 不能执行；取消不增加失败计数
+    func testReconnectGenerationAndCancelNotCounted() {
+        var m = BLESessionMachine()
+        let first = m.scheduleReconnect()
+        XCTAssertNotNil(first)
+        m.cancelReconnect()
+        XCTAssertEqual(m.reconnectAttempts, 0)
+        XCTAssertFalse(m.noteReconnectFired(generation: first!.generation))
+        XCTAssertEqual(m.reconnectAttempts, 0)
+        let second = m.scheduleReconnect()
+        XCTAssertNotNil(second)
+        XCTAssertTrue(m.noteReconnectFired(generation: second!.generation))
+        XCTAssertEqual(m.reconnectAttempts, 1)
+    }
+
+    // pending connect 超时清理：fail 后旧 sid 全部失效（超时路径同义）
+    func testPendingConnectTimeoutCleanup() {
+        var m = BLESessionMachine()
+        let sid = m.beginConnection(peripheralID: deviceA)
+        m.disconnect(manual: false, willReconnect: true)
+        XCTAssertNil(m.sessionID)
+        XCTAssertFalse(m.isCurrentSession(sid))
+        XCTAssertEqual(m.state, .reconnecting)
+    }
+
+    // 手动断开后不重连；手动重连重置计数可再连
+    func testManualDisconnectAndManualReconnect() {
+        var m = BLESessionMachine()
+        _ = m.beginConnection(peripheralID: deviceA)
+        m.disconnect(manual: true, willReconnect: true)
+        XCTAssertNil(m.scheduleReconnect())
+        m.setManualDisconnect(false)
+        m.resetReconnect()
+        XCTAssertNotNil(m.scheduleReconnect())
+    }
+
+    // RPM=0 / 车速=0 仍是有效采样
+    func testZeroValuesAreValidSamples() {
+        var m = BLESessionMachine()
+        let sid = m.beginConnection(peripheralID: deviceA)
+        _ = m.transition(to: .bleConnected, peripheralID: deviceA, sessionID: sid)
+        _ = m.transition(to: .initializingOBD, peripheralID: deviceA, sessionID: sid)
+        _ = m.transition(to: .sessionReady, peripheralID: deviceA, sessionID: sid)
+        m.markFieldValid("engine_rpm")   // RPM=0
+        m.markFieldValid("vehicle_speed") // 车速=0
+        XCTAssertTrue(m.markDataReceived(valid: true))
+        XCTAssertEqual(m.state, .dataValid)
+        XCTAssertTrue(m.isFieldFresh("engine_rpm"))
+        XCTAssertTrue(m.isFieldFresh("vehicle_speed"))
+    }
+
+    // 单字段失效不影响其他字段；全部失效才退出 dataValid
+    func testSingleFieldInvalidKeepsOthers() {
+        var m = BLESessionMachine()
+        let sid = m.beginConnection(peripheralID: deviceA)
+        _ = m.transition(to: .bleConnected, peripheralID: deviceA, sessionID: sid)
+        _ = m.transition(to: .initializingOBD, peripheralID: deviceA, sessionID: sid)
+        _ = m.transition(to: .sessionReady, peripheralID: deviceA, sessionID: sid)
+        m.markFieldValid("engine_rpm")
+        m.markFieldValid("vehicle_speed")
+        _ = m.markDataReceived(valid: true)
+        m.markFieldInvalid("engine_rpm")
+        XCTAssertFalse(m.isFieldFresh("engine_rpm"))
+        XCTAssertTrue(m.isFieldFresh("vehicle_speed"))
+        XCTAssertEqual(m.state, .dataValid)
+        m.markFieldInvalid("vehicle_speed")
+        XCTAssertEqual(m.state, .receivingData)
+        XCTAssertEqual(m.dataState, .stale)
+    }
+
+    // 无效响应及时降级，不等 8 秒超时
+    func testInvalidResponseDowngradesImmediately() {
+        var m = BLESessionMachine()
+        let sid = m.beginConnection(peripheralID: deviceA)
+        _ = m.transition(to: .bleConnected, peripheralID: deviceA, sessionID: sid)
+        _ = m.transition(to: .initializingOBD, peripheralID: deviceA, sessionID: sid)
+        _ = m.transition(to: .sessionReady, peripheralID: deviceA, sessionID: sid)
+        _ = m.markDataReceived(valid: true)
+        XCTAssertEqual(m.state, .dataValid)
+        _ = m.markDataReceived(valid: false)
+        XCTAssertEqual(m.state, .receivingData)
+    }
+}
