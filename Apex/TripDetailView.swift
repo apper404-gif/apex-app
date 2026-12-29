@@ -31,7 +31,7 @@ struct TripDetailView: View {
     @ObservedObject private var obdSnapshots = OBDSnapshotStore.shared
     @ObservedObject private var obdFuelUse = OBDFuelUseStore.shared
 
-    /// 手动单价（用户填写，>0 时优先）；未填则用自动抓取的南京指导价
+    /// 手动单价（用户填写，>0 时优先）；未填则用江苏发改委/市场现行价
     private var manualPrice: Double {
         switch selectedGrade {
         case 92: return price92
@@ -43,7 +43,9 @@ struct TripDetailView: View {
     private var unitPrice: Double { manualPrice > 0 ? manualPrice : (autoPrice ?? 0) }
     private var priceSourceText: String {
         if manualPrice > 0 { return "用户设定" }
-        if fuelPrice.current != nil { return "中国石化 · 南京指导价" }
+        if fuelPrice.current != nil {
+            return selectedGrade == 98 ? "江苏市场零售价 · 98号自主定价" : "江苏省发改委 · 最高零售价"
+        }
         return "未获取，填单价"
     }
     private var unitPriceBinding: Binding<Double> {
@@ -309,7 +311,7 @@ struct TripDetailView: View {
                             }
                         } label: {
                             HStack {
-                                Text("恢复南京指导价").foregroundColor(DT.accent)
+                                Text("恢复自动油价").foregroundColor(DT.accent)
                                 Spacer()
                                 Text(String(format: "%.2f 元/升", autoPrice ?? 0))
                                     .foregroundColor(DT.textSub)
@@ -321,7 +323,7 @@ struct TripDetailView: View {
                 }
             }
             if unitPrice <= 0 {
-                Text(fuelPrice.fetching ? "正在获取南京指导价…" : "指导价获取失败，填入每升单价后显示油费金额")
+                Text(fuelPrice.fetching ? "正在获取江苏现行油价…" : "现行油价获取失败，填入每升单价后显示油费金额")
                     .font(.caption2).foregroundColor(DT.textAux)
             }
         }
