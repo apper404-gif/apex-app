@@ -53,52 +53,53 @@ struct ParameterDefinition {
     let standardPID: String?      // SAE J1979 Mode 01 PID，nil=无标准 PID
     let validRange: ClosedRange<Double>
     let refreshInterval: TimeInterval
+    let staleAfter: TimeInterval
     let note: String
 }
 
 enum PIDRegistry {
     static let definitions: [TelemetryParameter: ParameterDefinition] = [
         .engineRPM: .init(parameter: .engineRPM, nameCN: "发动机转速", nameEN: "Engine RPM",
-                          unit: "rpm", standardPID: "0C", validRange: 0...9000, refreshInterval: 0.2, note: ""),
+                          unit: "rpm", standardPID: "0C", validRange: 0...9000, refreshInterval: 0.2, staleAfter: 1.5, note: ""),
         .vehicleSpeed: .init(parameter: .vehicleSpeed, nameCN: "车速", nameEN: "Vehicle Speed",
-                             unit: "km/h", standardPID: "0D", validRange: 0...300, refreshInterval: 0.2, note: ""),
+                             unit: "km/h", standardPID: "0D", validRange: 0...300, refreshInterval: 0.2, staleAfter: 1.5, note: ""),
         .coolantTemperature: .init(parameter: .coolantTemperature, nameCN: "冷却液温度", nameEN: "Coolant Temperature",
-                                   unit: "°C", standardPID: "05", validRange: -40...150, refreshInterval: 1, note: ""),
+                                   unit: "°C", standardPID: "05", validRange: -40...150, refreshInterval: 2, staleAfter: 12, note: ""),
         .oilTemperature: .init(parameter: .oilTemperature, nameCN: "机油温度", nameEN: "Oil Temperature",
-                               unit: "°C", standardPID: nil, validRange: -40...180, refreshInterval: 1,
+                               unit: "°C", standardPID: nil, validRange: -40...180, refreshInterval: 2, staleAfter: 12,
                                note: "标准 OBD 不保证；AD20 经已验证厂家通道读取"),
         .transmissionTemperature: .init(parameter: .transmissionTemperature, nameCN: "变速箱温度", nameEN: "Transmission Temperature",
-                                        unit: "°C", standardPID: nil, validRange: -40...180, refreshInterval: 1,
+                                        unit: "°C", standardPID: nil, validRange: -40...180, refreshInterval: 2, staleAfter: 12,
                                         note: "标准 OBD 不保证；AD20 经已验证厂家通道读取"),
         .turboPressure: .init(parameter: .turboPressure, nameCN: "涡轮压力", nameEN: "Turbo Pressure",
-                              unit: "bar", standardPID: nil, validRange: -1...3, refreshInterval: 0.2,
+                              unit: "bar", standardPID: nil, validRange: -1...3, refreshInterval: 0.2, staleAfter: 1.5,
                               note: "AD20 已实测不支持（标准 PID 与厂家 DID 均无响应），禁止估算冒充"),
         .intakePressure: .init(parameter: .intakePressure, nameCN: "进气压力", nameEN: "Intake Manifold Pressure",
-                               unit: "kPa", standardPID: "0B", validRange: 0...255, refreshInterval: 0.5,
+                               unit: "kPa", standardPID: "0B", validRange: 0...255, refreshInterval: 3, staleAfter: 15,
                                note: "已有不支持证据（位图不含0B+实车超时）；6.1连接时探测一次复核，无响应标unsupported停发"),
         .intakeTemperature: .init(parameter: .intakeTemperature, nameCN: "进气温度", nameEN: "Intake Air Temperature",
-                                  unit: "°C", standardPID: "0F", validRange: -40...150, refreshInterval: 1, note: ""),
+                                  unit: "°C", standardPID: "0F", validRange: -40...150, refreshInterval: 3, staleAfter: 15, note: ""),
         .throttlePosition: .init(parameter: .throttlePosition, nameCN: "节气门开度", nameEN: "Throttle Position",
-                                 unit: "%", standardPID: "11", validRange: 0...100, refreshInterval: 0.2, note: ""),
+                                 unit: "%", standardPID: "11", validRange: 0...100, refreshInterval: 0.5, staleAfter: 3, note: ""),
         .maf: .init(parameter: .maf, nameCN: "空气流量", nameEN: "Mass Air Flow",
-                    unit: "g/s", standardPID: "10", validRange: 0...300, refreshInterval: 0.2, note: ""),
+                    unit: "g/s", standardPID: "10", validRange: 0...300, refreshInterval: 1, staleAfter: 3, note: ""),
         .engineLoad: .init(parameter: .engineLoad, nameCN: "发动机负荷", nameEN: "Engine Load",
-                           unit: "%", standardPID: "04", validRange: 0...100, refreshInterval: 0.5, note: ""),
+                           unit: "%", standardPID: "04", validRange: 0...100, refreshInterval: 1, staleAfter: 4, note: ""),
         .batteryVoltage: .init(parameter: .batteryVoltage, nameCN: "电瓶电压", nameEN: "Battery Voltage",
-                               unit: "V", standardPID: "42", validRange: 0...20, refreshInterval: 1, note: ""),
+                               unit: "V", standardPID: "42", validRange: 0...20, refreshInterval: 2, staleAfter: 10, note: ""),
         .fuelLevel: .init(parameter: .fuelLevel, nameCN: "燃油液位", nameEN: "Fuel Level",
-                          unit: "%", standardPID: "2F", validRange: 0...100, refreshInterval: 5, note: ""),
+                          unit: "%", standardPID: "2F", validRange: 0...100, refreshInterval: 5, staleAfter: 20, note: ""),
         .fuelConsumption: .init(parameter: .fuelConsumption, nameCN: "燃油消耗", nameEN: "Fuel Consumption",
-                                unit: "L/h", standardPID: nil, validRange: 0...100, refreshInterval: 1,
+                                unit: "L/h", standardPID: nil, validRange: 0...100, refreshInterval: 0.5, staleAfter: 3,
                                 note: "PID 5E 燃油流量为实测；MAF 换算为 estimated（假设汽油、空燃比 14.7、密度 745g/L），不得标实测、不入行程遥测库"),
         .acceleratorPedalD: .init(parameter: .acceleratorPedalD, nameCN: "加速踏板位置D", nameEN: "Accelerator Pedal Position D",
-                                  unit: "%", standardPID: "49", validRange: 0...100, refreshInterval: 0.5,
+                                  unit: "%", standardPID: "49", validRange: 0...100, refreshInterval: 1, staleAfter: 4,
                                   note: "阶段6.1新增，真机验证前 supported=nil"),
         .acceleratorPedalE: .init(parameter: .acceleratorPedalE, nameCN: "加速踏板位置E", nameEN: "Accelerator Pedal Position E",
-                                  unit: "%", standardPID: "4A", validRange: 0...100, refreshInterval: 0.5,
+                                  unit: "%", standardPID: "4A", validRange: 0...100, refreshInterval: 1, staleAfter: 4,
                                   note: "阶段6.1新增，真机验证前 supported=nil"),
         .ambientTemperature: .init(parameter: .ambientTemperature, nameCN: "环境温度", nameEN: "Ambient Air Temperature",
-                                   unit: "°C", standardPID: "46", validRange: -40...80, refreshInterval: 5,
+                                   unit: "°C", standardPID: "46", validRange: -40...80, refreshInterval: 5, staleAfter: 20,
                                    note: "阶段6.1新增，真机验证前 supported=nil"),
     ]
 
@@ -149,7 +150,10 @@ struct VehicleTelemetry {
 // MARK: 标准化
 
 enum TelemetryNormalizer {
-    static let staleAfter: TimeInterval = 5
+    /// 每字段按自己的轮转周期过期：快字段 1.5 秒，慢字段 10-20 秒。
+    static func staleAfter(for p: TelemetryParameter) -> TimeInterval {
+        PIDRegistry.definition(p).staleAfter
+    }
 
     static func normalize(_ p: TelemetryParameter, _ v: TelemetryValue, now: Date = Date()) -> TelemetryValue {
         var out = v
@@ -160,7 +164,7 @@ enum TelemetryNormalizer {
                 return out
             }
             // stale 只按最后收到有效采样时间判断，绝不按数值变化时间
-            if let ts = v.lastReceivedAt, now.timeIntervalSince(ts) > staleAfter, v.quality == .valid {
+            if let ts = v.lastReceivedAt, now.timeIntervalSince(ts) > staleAfter(for: p), v.quality == .valid {
                 out.quality = .stale
             }
         } else if v.quality == .valid {
@@ -297,7 +301,7 @@ final class AD20Adapter: OBDProtocolAdapter {
     // 6.1 缺陷 A 修复：OBDManager 逐参数记录 paramSampleAt（字段赋
     // 非 nil 新采样时 didSet 记录）；只有该参数出现新的采样时刻才
     // 刷新其 lastReceivedAt。连接存活/UI 刷新/全局快照不再代理刷新；
-    // 超时、无效、解析失败不赋值故不刷新，停响应 >5s 独立转 stale。
+    // 超时、无效、解析失败不赋值故不刷新，停响应超过该字段 stale 阈值独立转 stale。
     // 恒定值每轮新采样仍保持 valid。
     private struct ParamState {
         var lastValidValue: Double?
@@ -358,7 +362,7 @@ final class AD20Adapter: OBDProtocolAdapter {
         self.handler = handler
         timer?.invalidate()
         // 断开也持续推送 unavailable 快照：页面不得把旧数据当实时数据
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
             handler(self.snapshot())
         }
@@ -404,7 +408,7 @@ final class AD20Adapter: OBDProtocolAdapter {
         guard let manager = managerIfAvailable, manager.isConnected else {
             if wasConnected {
                 wasConnected = false
-                paramStates = [:] // 断开立即失效，不等 5s，不保留旧值
+                paramStates = [:] // 断开立即失效，不等 stale 阈值，不保留旧值
                 OBDLogger.shared.log(device: adapterID, kind: OBDLogKind.connectError.rawValue,
                                      result: "设备断开，实时值清除")
             }
@@ -452,7 +456,7 @@ final class AD20Adapter: OBDProtocolAdapter {
                 continue
             }
             // 仅该参数出现新的采样时刻才算采样到达（缺陷 A）；
-            // 同一采样被 0.25s 快照重复看到不刷新 lastReceivedAt。
+            // 同一采样被 0.1s 快照重复看到不刷新 lastReceivedAt。
             if let v = item.0, let sampleAt = item.3,
                state.lastSampleAt == nil || sampleAt > state.lastSampleAt! {
                 state.lastSampleAt = sampleAt
@@ -474,7 +478,7 @@ final class AD20Adapter: OBDProtocolAdapter {
             }
             paramStates[p] = state
             if let value = state.lastValidValue, let received = state.lastReceivedAt {
-                let fresh = now.timeIntervalSince(received) <= TelemetryNormalizer.staleAfter
+                let fresh = now.timeIntervalSince(received) <= TelemetryNormalizer.staleAfter(for: p)
                 t.set(p, TelemetryValue(value: value, unit: PIDRegistry.definition(p).unit,
                                         timestamp: received, source: item.1,
                                         quality: fresh ? .valid : .stale,
@@ -612,7 +616,7 @@ final class TelemetryStore: ObservableObject {
         TelemetryScheduler.shared.start { [weak self] t in
             guard let self else { return }
             self.latestTelemetry = t // 内部采样时间必更新
-            // 去重：可见状态无变化不触发 Published，避免 0.25s 无效刷新
+            // 去重：可见状态无变化不触发 Published，避免 0.1s 无效刷新
             if !Self.sameTelemetry(self.telemetry, t) { self.telemetry = t }
             let e = adapter.extras()
             if e.connectedName != self.extras.connectedName

@@ -259,41 +259,51 @@ final class OBDManager: NSObject, ObservableObject {
     /// 变速箱油温（GM 厂家 PID 22 1940，公式 A-40°C，Torque GM 扩展 PID / OBDb CT5 数据）
     @Published var transTempC: Int? { didSet { if transTempC != nil { noteSample("trans_temp") } } }
     @Published var transTempSupported: Bool?
-    /// 实测档位（0-10）：标准 PID 01 A4 或 GM 厂家 PID 22 199A 探到才有值，
-    /// nil=还没探到/不支持，仪表盘按车速/转速推断显示（老大定：必须显示档位）。
+    /// 实际挡位（0-10）：标准 PID 01 A4 或 GM 厂家 PID 22 199A 探到才有值。
     /// 01A4 解析（SAE J1979 查证）：A0=档位支持、A1=速比支持，
-    /// B 高 4 位=实际档位（0 空档，1-15 档，1 也可能指倒档），速比=(256C+D)/1000。
+    /// B 高 4 位=实际挡位（0 空档，1-15 档，1 也可能指倒档），速比=(256C+D)/1000。
     /// 22199A（Torque GM 扩展表 Current Gear，公式 A，老 GM 车验证、CT5 未验证）。
     @Published var gearValue: Int?
-    /// 档位来源说明（只在 OBD 页/诊断日志留痕，仪表盘不标推断小字）
-    @Published var gearSourceText = "推断（未探到档位 PID）"
+    /// 换挡杆位置候选值：GM 厂家 DID 22 1B30（TCM DA18）社区 OBDb 映射
+    /// 1=N、2=P、3=R、4...13=D1...D10。该映射来自 CT4/CT5 社区数据，
+    /// 尚待本车真机验证；只有收到 1...13 的真实响应才采用，失败回退实际挡位。
+    @Published private(set) var gearSelectorValue: Int?
+    private var gearSampleAt: Date?
+    private var gearSelectorSampleAt: Date?
+    /// 档位来源说明（只在 OBD 页/诊断日志留痕）
+    @Published var gearSourceText = "未探到挡位 PID"
     /// 手动模式（老大定 M1-M10）：true=手动 M、false=自动 D、nil=未知。
     /// 公开资料未查到 GM 手动模式可靠 PID（22199A 只是当前档位，
     /// Selected Gear 无公开 PID 号），现慢轮询探测 199A 邻近候选
     /// 22 1999/199B/199C/199D 只记诊断日志原始响应，不据此标 M；
     /// 实车对比 D/M 两态日志确认某候选位后，在 applyManualProbe 里接判定。
     @Published private(set) var manualMode: Bool?
-    private var manualProbeDone = false  // 连接后只探一次（1.0.25实车每轮1.5s×4超时拖慢）
-    /// 统一档位显示：实测 1-10 手动 M1-M10 / 自动 D1-D10（未知按 D，
-    /// 不乱标 M）；无实测行驶 D/M、静止 P。全 App 共用此入口。
+    private var manualProbeIndex = 0  // 候选逐个低优先级探测，不再一轮塞 4 个
+    /// 统一档位显示：优先新鲜的 22 1B30 换挡杆位置（N/P/R/D1-D10），
+    /// 其次新鲜的实际挡位；两者都无/过期显示 --，不再按车速推断 P/D。
     var gearDisplayText: String {
-        let prefix = manualMode == true ? "M" : "D"
-        if let gear = gearValue, (1...10).contains(gear) { return "\(prefix)\(gear)" }
-        return (speedKmh ?? 0) > 0 ? prefix : "P"
+        let now = Date()
+        let selectorFresh = gearSelectorSampleAt.map {
+            now.timeIntervalSince($0) <= PollingTask.gear.staleAfter
+        } ?? false
+        let actualFresh = gearSampleAt.map {
+            now.timeIntervalSince($0) <= PollingTask.gear.staleAfter
+        } ?? false
+        return GearDisplay.text(selectorValue: gearSelectorValue,
+                                selectorFresh: selectorFresh,
+                                actualGear: gearValue,
+                                actualFresh: actualFresh,
+                                manualMode: manualMode)
     }
     /// 手动判定预留接口：候选探测原始响应只留痕，确认编码前不置 manualMode
     private func applyManualProbe(pid: String, raw: String) {
         log("手动模式探测 \(pid) 原始响应：\(raw.isEmpty ? "（空/超时）" : raw)（未确认编码，不标 M）")
     }
-    /// 连接后只探一次候选（1.0.26：22199x 每轮超时严重拖慢，不再周期探测）
-    private func manualProbeDue() -> Bool {
-        if manualProbeDone { return false }
-        manualProbeDone = true
-        return true
-    }
-    private var gearSource: Int?   // 0=01A4 1=22199A，通了记住只轮询这一路
+    private var gearSource: Int?   // 0=01A4 1=22199A 2=221B30，通了记住只轮询这一路
+    private var gearProbeCursor = 0 // 未知来源时依次探 221B30 -> 01A4 -> 22199A，每轮只探一路
     private var gearFailRounds = 0
-    private var gearRetryCooldown = 0
+    private var gearKnownFailCount = 0
+    private var nextGearProbeAt = Date.distantPast
     /// 实测燃油流量（L/h）：PID 5E 燃油流量优先，不支持时 MAF PID 10 换算
     /// （空燃比 14.7、汽油密度 745g/L）。nil=还没读到/都不支持
     @Published var fuelRateLph: Double? { didSet { if fuelRateLph != nil { noteSample("fuel_consumption") } } }
@@ -302,6 +312,7 @@ final class OBDManager: NSObject, ObservableObject {
     private var mafSupported: Bool?
     private var fuelFlowFailCount = 0
     private var mafFailCount = 0
+    private var fuelProbeUseMAF = false // 5E/MAF 交替探测，避免单次失败误判或长期堵住 MAF
     private var lastFuelRate: Double?
     private var lastFuelRateAt: Date?
     /// 增压压力（bar）：进气歧管绝对压力 PID 0B(kPa) − 大气压 PID 33(kPa)，
@@ -398,7 +409,11 @@ final class OBDManager: NSObject, ObservableObject {
     private var baroSupported: Bool?
     private var boostFailCount = 0
     private var baroFailCount = 0
-    private var boostBitmapLogged = false  // 支持PID位图只记一次
+    private var boostBitmapLogged = false  // 支持PID位图只记一次（兼容旧状态重置）
+    private var bitmapProbeIndex = 0       // 位图 00/20/40/60 逐个低优先级探测
+    private var pollingScheduler = PollingScheduler()
+    private var pollingStartedAt: Date?
+    private var freezeFrameProbePending = false
     @Published var clearingDTCs = false
     private var oilTempFailCount = 0
     private var transTempFailCount = 0
@@ -1096,37 +1111,34 @@ final class OBDManager: NSObject, ObservableObject {
     private var pollTick = 0
     private var pollStartedRounds = 0
     private var pollSkippedTicks = 0
-    /// 1.0.1 快轮询：0.2 秒一拍，转速/车速每拍读（仪表盘/0-100/转速刷新判定），
-    /// 慢数据（水温/油量/燃油流量/油温/电压）每 10 拍（2 秒）读一轮，不增加慢 PID 负担。
-    /// 防堆积：上一轮请求未回完（队列非空/当前命令未完成）时本拍直接跳过、不排队，
-    /// 快命令超时 0.6 秒丢弃，实际间隔由设备响应速度决定、不会越积越慢。
+    /// 优先级轮询：Timer 每 0.05 秒检查一次到期任务，但快字段（挡位/转速/车速）
+    /// 目标周期 0.2 秒；每轮最多再带 1 个次要请求。队列未空时整拍跳过不堆积，
+    /// 慢 PID 不再整批排队堵住快数据。调度细则见 PollingPolicy.swift。
     private func startPolling() {
         guard let pollSession = machine.sessionID else { return }
         pollTimer?.invalidate()
         pollTick = 0
         pollStartedRounds = 0
         pollSkippedTicks = 0
-        if pollOnce(slowPhase: 0) { pollStartedRounds += 1 }
+        pollingScheduler.reset()
+        pollingStartedAt = Date()
+        if pollOnce() { pollStartedRounds += 1 }
         // .common 模式：界面滚动/后台保活期间 Timer 不停（默认模式滚动就停拍）
-        pollTimer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+        pollTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self, self.machine.sessionID == pollSession else {
                 self?.pollTimer?.invalidate(); self?.pollTimer = nil
                 return
             }
             self.checkEcuStale()
             self.pollTick += 1
-            // 缺陷 D：慢轮询两相拆拍交替（每10拍一相）：相0核心慢参数，
-            // 相1为6.1新PID。核心温度每4s一轮（<stale 5s），新PID超时
-            // 不再与核心慢参数同轮叠加阻塞快轮询。
-            let slowPhase: Int? = self.pollTick % 10 == 0 ? (self.pollTick / 10) % 2 : nil
-            if self.pollOnce(slowPhase: slowPhase) {
+            if self.pollOnce() {
                 self.pollStartedRounds += 1
             } else {
                 self.pollSkippedTicks += 1
             }
-            // 每 50 拍（10 秒）记一次实际发起/跳过数，诊断日志可核对真实刷新率
-            if self.pollTick % 50 == 0 {
-                self.log("快轮询 0.2s/拍：近10秒发起 \(self.pollStartedRounds) 轮、跳过 \(self.pollSkippedTicks) 拍（防堆积）")
+            // 每 200 拍（10 秒）记一次实际发起/跳过数，诊断日志可核对真实刷新率
+            if self.pollTick % 200 == 0 {
+                self.log("优先级轮询：近10秒发起 \(self.pollStartedRounds) 轮、跳过/等待 \(self.pollSkippedTicks) 拍（快字段目标0.2s、次要每轮最多1个）")
                 self.pollStartedRounds = 0
                 self.pollSkippedTicks = 0
             }
@@ -1134,11 +1146,53 @@ final class OBDManager: NSObject, ObservableObject {
         RunLoop.main.add(pollTimer!, forMode: .common)
     }
 
+    /// 当前可调度任务：已判定不支持的 PID 不再入队；探测类任务延迟到连接稳定后，
+    /// 且只占最低优先级的一个次要槽位。
+    private func availablePollingTasks(now: Date) -> Set<PollingTask> {
+        var tasks: Set<PollingTask> = [.engineRPM, .vehicleSpeed]
+        if gearSource != nil || now >= nextGearProbeAt { tasks.insert(.gear) }
+        if throttleSupported != false { tasks.insert(.throttle) }
+        if fuelFlowSupported != false || mafSupported != false { tasks.insert(.fuelRate) }
+        // 5E 供油耗时 MAF 仍单独低频刷新供驾驶舱显示；MAF 本身供油耗时不重复请求。
+        if mafSupported != false, fuelFlowSupported == true { tasks.insert(.maf) }
+        if engineLoadSupported != false { tasks.insert(.engineLoad) }
+        if pedalDSupported != false { tasks.insert(.acceleratorPedalD) }
+        if pedalESupported != false { tasks.insert(.acceleratorPedalE) }
+        tasks.insert(.batteryVoltage)
+        tasks.insert(.coolantTemperature)
+        if oilTempSupported != false { tasks.insert(.oilTemperature) }
+        if transTempSupported != false { tasks.insert(.transmissionTemperature) }
+        if intakeTempSupported != false { tasks.insert(.intakeTemperature) }
+        if intakePressureSupported == true || !intakePressureProbeDone {
+            tasks.insert(.intakePressure)
+        }
+        if ambientTempSupported != false { tasks.insert(.ambientTemperature) }
+        if baroSupported != false { tasks.insert(.barometricPressure) }
+        tasks.insert(.fuelLevel)
+        let probeReady = pollingStartedAt.map { now.timeIntervalSince($0) >= 3 } ?? false
+        if probeReady, freezeFrameProbePending || bitmapProbeIndex < 4 || manualProbeIndex < 4 {
+            tasks.insert(.probe)
+        }
+        return tasks
+    }
+
+    private func notePollingSuccess() {
+        pollFailCycles = 0
+        if statusText.contains("无响应") {
+            statusText = ad20Mode ? "已连接 · 实时读取中（AD20）" : "已连接 · 实时读取中"
+        }
+    }
+
     /// 转速/车速读到新值时调用（ELM/AD20 快轮询共用）：刷新存活时间；
     /// ECU 睡眠后数据回来（重新打火）恢复连接事件（保活/灵动岛随之恢复）。
     private func noteEcuData() {
         lastEcuDataAt = Date()
-        if firstRpmAt == nil, (rpm ?? 0) > 0 { firstRpmAt = Date(); log("RPM首次有效数据 \(rpm ?? 0)"); readDTCs() }
+        if firstRpmAt == nil, (rpm ?? 0) > 0 {
+            firstRpmAt = Date(); log("RPM首次有效数据 \(rpm ?? 0)")
+            // 故障码链每步超时较长，延后自动读取且只在静止时启动，
+            // 先让挡位/快数据稳定；用户手动点诊断读取不受此延迟影响。
+            scheduleAutoDTCRead()
+        }
         _ = machine.markDataReceived(valid: true); syncMachine()
         if ecuAsleep {
             ecuAsleep = false
@@ -1147,6 +1201,18 @@ final class OBDManager: NSObject, ObservableObject {
             log("ECU 恢复响应，实时数据继续")
             OpLogStore.log(.obd, "ECU 恢复响应（重新打火），实时数据继续")
             notifyConnectionChange(true)
+        }
+    }
+
+    private func scheduleAutoDTCRead() {
+        let dtcSession = machine.sessionID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.machine.sessionID == dtcSession, self.isConnected else { return }
+            if (self.speedKmh ?? 0) > 0 {
+                self.scheduleAutoDTCRead() // 行驶中不让诊断链堵挡位，静止后再读
+                return
+            }
+            self.readDTCs()
         }
     }
 
@@ -1174,7 +1240,8 @@ final class OBDManager: NSObject, ObservableObject {
         rpm = nil; speedKmh = nil; voltage = nil; coolantC = nil
         oilTempC = nil; transTempC = nil; boostBar = nil; boostHistory = []; mafGs = nil; mafHistory = []
         manifoldKPa = nil; baroKPa = nil
-        intakeTempC = nil; throttlePercent = nil; gearValue = nil
+        intakeTempC = nil; throttlePercent = nil; gearValue = nil; gearSelectorValue = nil
+        gearSampleAt = nil; gearSelectorSampleAt = nil
         engineLoadPercent = nil; pedalDPercent = nil; pedalEPercent = nil
         ambientTempC = nil; intakePressureKPa = nil
         fuelRateLph = nil; lastFuelRate = nil; lastFuelRateAt = nil
@@ -1186,37 +1253,73 @@ final class OBDManager: NSObject, ObservableObject {
         notifyConnectionChange(false)
     }
 
-    /// 档位探测（慢轮询调用）：01A4 与 22199A 两路都探，哪个先有合理响应（0-10）用哪个，
-    /// 之后只轮询通的那路。两路连续 3 轮无响应先停探、每 15 个慢轮询重试一次
-    /// （熄火时 TCM 可能睡着，打火后还能探到）。原始响应记诊断日志供实车核对。
-    private func gearProbeDue() -> Bool {
-        if gearSource != nil { return true }
-        if gearFailRounds < 3 { return true }
-        gearRetryCooldown += 1
-        if gearRetryCooldown >= 15 { gearRetryCooldown = 0; gearFailRounds = 0; return true }
-        return false
+    /// 本轮挡位要探/读哪一路：已知来源只读该路；未知时依次探
+    /// 221B30（换挡杆位置）-> 01A4（实际挡位）-> 22199A（实际挡位），每轮只发一个请求。
+    private func gearRequestSource() -> Int {
+        gearSource ?? [2, 0, 1][min(gearProbeCursor, 2)]
     }
 
     private func applyGear(_ value: Int, source: Int, raw: String) {
         guard (0...10).contains(value) else {
-            log("档位响应值 \(value) 超出 0-10 不采用，原始：\(raw)")
+            log("挡位响应值 \(value) 超出 0-10 不采用，原始：\(raw)")
+            noteGearRequestFailed(source: source)
             return
         }
         if gearSource != source {
-            log("档位通（\(source == 0 ? "01A4" : "22199A")）=\(value)，原始响应：\(raw)")
+            log("挡位通（\(source == 0 ? "01A4" : "22199A")）=\(value)，原始响应：\(raw)")
         }
         gearSource = source
         gearValue = value
+        gearSampleAt = Date()
         gearFailRounds = 0
+        gearKnownFailCount = 0
         gearSourceText = source == 0 ? "实测 PID 01A4" : "实测 PID 22199A"
     }
 
-    private func gearProbeFailed() {
+    /// 22 1B30 社区映射：1=N、2=P、3=R、4...13=D1...D10。
+    /// 只有真实响应落在 1...13 才锁定该来源；本车验证前报告中标为候选来源。
+    private func applyGearSelector(_ value: Int, raw: String) {
+        guard (1...13).contains(value) else {
+            log("换挡杆位置 221B30 响应值 \(value) 超出 1-13 不采用，原始：\(raw)")
+            noteGearRequestFailed(source: 2)
+            return
+        }
+        if gearSource != 2 {
+            log("换挡杆位置 221B30 通=\(value)，原始响应：\(raw)")
+        }
+        gearSource = 2
+        gearSelectorValue = value
+        gearSelectorSampleAt = Date()
+        gearValue = value >= 4 ? value - 3 : 0
+        gearSampleAt = gearSelectorSampleAt
+        gearFailRounds = 0
+        gearKnownFailCount = 0
+        gearSourceText = "候选实测 DID 221B30（待本车验证）"
+    }
+
+    private func noteGearRequestFailed(source: Int) {
+        if gearSource == source {
+            gearKnownFailCount += 1
+            if gearKnownFailCount >= 3 {
+                log("挡位来源 \(source) 连续 3 次无合理响应，重新轮探三路来源")
+                gearSource = nil
+                gearProbeCursor = 0
+                gearKnownFailCount = 0
+                gearFailRounds = 0
+                nextGearProbeAt = Date()
+                gearSourceText = "未探到挡位 PID"
+            }
+            return
+        }
         guard gearSource == nil else { return }
-        gearFailRounds += 1
-        if gearFailRounds == 3 {
-            gearSourceText = "推断（01A4/22199A 均无响应）"
-            log("档位 01A4/22199A 连续 3 轮无合理响应，仪表盘按车速/转速推断显示，稍后自动重试探测")
+        gearProbeCursor += 1
+        if gearProbeCursor >= 3 {
+            gearProbeCursor = 0
+            gearFailRounds += 1
+            let delay: TimeInterval = gearFailRounds >= 3 ? 15 : 1
+            nextGearProbeAt = Date().addingTimeInterval(delay)
+            gearSourceText = "未探到挡位 PID"
+            log("挡位 221B30/01A4/22199A 一轮均无合理响应（第\(gearFailRounds)轮），\(Int(delay))秒后重试；无实测显示 --，不推断 P/D")
         }
     }
 
@@ -1289,263 +1392,269 @@ final class OBDManager: NSObject, ObservableObject {
         }
     }
 
-    /// 返回是否真正发起本轮（上一轮未回完时返回 false，本拍跳过不排队）
+    /// ELM 优先级轮询：队列空才选任务；挡位/转速/车速优先，每轮最多 1 个次要请求。
     @discardableResult
-    private func pollOnce(slowPhase: Int? = 0) -> Bool {
-        if ad20Mode { return ad20PollOnce(slowPhase: slowPhase) }
+    private func pollOnce() -> Bool {
+        if ad20Mode { return ad20PollOnce() }
         guard initDone, elmReady, queue.isEmpty, current == nil else { return false }
-        var gotAny = false
-        send("010C", timeout: 0.6) { [weak self] r in
-            if let b = Self.pidBytes(r, pid: "0C"), b.count >= 2 {
-                gotAny = true
-                self?.rpm = (b[0] * 256 + b[1]) / 4
-                self?.noteEcuData()
-            } else { self?.noteFieldInvalid("engine_rpm") }
-        }
-        send("010D", timeout: 0.6) { [weak self] r in
-            if let b = Self.pidBytes(r, pid: "0D"), let v = b.first {
-                gotAny = true; self?.speedKmh = v; self?.noteEcuData()
-            } else { self?.noteFieldInvalid("vehicle_speed") }
-        }
-        guard let slowPhase else { return true }
-        if slowPhase == 0 {
-        send("0105", timeout: 3) { [weak self] r in
-            if let b = Self.pidBytes(r, pid: "05"), let v = b.first { gotAny = true; self?.coolantC = v - 40 }
-        }
-        send("012F", timeout: 3) { [weak self] r in
-            guard let self, let b = Self.pidBytes(r, pid: "2F"), let v = b.first else { return }
-            gotAny = true
-            self.recordFuelReading(Double(v) * 100.0 / 255.0)
-        }
-        // 实测油耗：PID 5E 燃油流量 (256A+B)/20 L/h 优先；
-        // 探明不支持后改 MAF PID 10 (256A+B)/100 g/s 换算
-        if fuelFlowSupported != false {
-            send("015E", timeout: 3) { [weak self] r in
-                guard let self else { return }
-                if let b = Self.pidBytes(r, pid: "5E"), b.count >= 2 {
-                    gotAny = true
-                    self.fuelFlowSupported = true; self.fuelFlowFailCount = 0
-                    self.recordFuelRate(Double(b[0] * 256 + b[1]) / 20, source: "燃油流量")
-                } else {
-                    self.fuelFlowFailCount += 1
-                    if self.fuelFlowFailCount >= 1 { // 连接探一次失败即停发改MAF，不再每轮2.5s超时
-                        self.fuelFlowSupported = false
-                        self.log("燃油流量 PID 5E 无响应，判定不支持，改 MAF 换算")
-                    }
-                }
+        let tasks = pollingScheduler.select(now: Date(), available: availablePollingTasks(now: Date()))
+        guard !tasks.isEmpty else { return false }
+        for task in tasks { enqueueELMTask(task) }
+        return true
+    }
+
+    private func enqueueELMTask(_ task: PollingTask) {
+        switch task {
+        case .gear:
+            enqueueGearELM()
+        case .engineRPM:
+            send("010C", timeout: task.timeout) { [weak self] r in
+                if let b = Self.pidBytes(r, pid: "0C"), b.count >= 2 {
+                    self?.rpm = (b[0] * 256 + b[1]) / 4
+                    self?.noteEcuData(); self?.notePollingSuccess()
+                } else { self?.noteFieldInvalid("engine_rpm") }
             }
-        } else if mafSupported != false {
-            send("0110", timeout: 3) { [weak self] r in
-                guard let self else { return }
-                if let b = Self.pidBytes(r, pid: "10"), b.count >= 2 {
-                    gotAny = true
-                    self.mafSupported = true; self.mafFailCount = 0
-                    let gs = Double(b[0] * 256 + b[1]) / 100
-                    self.mafGs = gs
-                    let now = Date()
-                    if self.mafHistory.last.map({ now.timeIntervalSince($0.date) >= 0.9 }) ?? true {
-                        self.mafHistory.append((date: now, gs: gs))
-                        self.mafHistory.removeAll { now.timeIntervalSince($0.date) > 60 }
-                    }
-                    self.recordFuelRate(Self.mafToLph(gs), source: "MAF换算")
-                } else {
-                    self.mafFailCount += 1
-                    if self.mafFailCount >= 3 {
-                        self.mafSupported = false
-                        self.log("MAF PID 10 无响应，实测油耗不可用（行程回退估算）")
-                    }
-                }
+        case .vehicleSpeed:
+            send("010D", timeout: task.timeout) { [weak self] r in
+                if let b = Self.pidBytes(r, pid: "0D"), let v = b.first {
+                    self?.speedKmh = v
+                    self?.noteEcuData(); self?.notePollingSuccess()
+                } else { self?.noteFieldInvalid("vehicle_speed") }
             }
-        }
-        if oilTempSupported != false {
-            send("015C", timeout: 3) { [weak self] r in
-                guard let self else { return }
-                if let b = Self.pidBytes(r, pid: "5C"), let v = b.first {
-                    gotAny = true; self.oilTempC = v - 40; self.oilTempSupported = true; self.oilTempFailCount = 0
-                } else {
-                    self.oilTempFailCount += 1
-                    if self.oilTempFailCount >= 3 { self.oilTempSupported = false; self.log("机油温度 PID 5C 无响应，判定不支持") }
-                }
-            }
-        }
-        if transTempSupported != false {
-            send("221940", timeout: 3) { [weak self] r in
-                guard let self else { return }
-                let hex = r.uppercased().filter { $0.isHexDigit }
-                if let range = hex.range(of: "621940"), hex.count >= 6,
-                   let v = Int(String(hex[range.upperBound...].prefix(2)), radix: 16) {
-                    gotAny = true; self.transTempC = v - 40; self.transTempSupported = true; self.transTempFailCount = 0
-                } else {
-                    self.transTempFailCount += 1
-                    if self.transTempFailCount >= 3 { self.transTempSupported = false; self.log("变速箱油温 221940 无响应，判定不支持（ELM 未设 TCM 头）") }
-                }
-            }
-        }
-        // 增压：0B连接探一次，失败停发（位图证不支持）；厂家DID 2220E3每慢轮询探（1s超时），
-        // 连续10次不通降为每10慢轮询探一次，通了每慢轮询轮询。ELM未设ECM头，广播试探。
-        if false { // 增压已移除，不再请求 2220E3
-            send("2220E3", timeout: 1) { [weak self] r in
-                guard let self else { return }
-                let hex = r.uppercased().filter { $0.isHexDigit }
-                if let range = hex.range(of: "6220E3"),
-                   let v = Int(String(hex[range.upperBound...].prefix(4)), radix: 16) {
-                    gotAny = true; self.applyBoostDid(kPa: Double(v) / 100, raw: r, addr: "ELM广播")
-                } else { self.applyBoostDid(kPa: -1, raw: r, addr: "ELM广播") }
-            }
-        } else if false { // 增压已移除，不再请求 010B
-            send("010B", timeout: 1) { [weak self] r in
-                guard let self else { return }
-                if let b = Self.pidBytes(r, pid: "0B"), let v = b.first {
-                    gotAny = true; self.manifoldKPa = Double(v); self.applyBoost()
-                } else { self.boostProbeFailed() }
-            }
-        }
-        if baroSupported != false {
-            send("0133", timeout: 3) { [weak self] r in
-                guard let self else { return }
-                if let b = Self.pidBytes(r, pid: "33"), let v = b.first {
-                    gotAny = true; self.baroKPa = v; self.baroSupported = true; self.baroFailCount = 0
-                    self.applyBoost()
-                } else { self.baroProbeFailed() }
-            }
-        }
-        if intakeTempSupported != false {
-            send("010F", timeout: 3) { [weak self] r in
-                guard let self else { return }
-                if let b = Self.pidBytes(r, pid: "0F"), let v = b.first {
-                    gotAny = true; self.intakeTempC = v - 40; self.intakeTempSupported = true; self.intakeTempFailCount = 0
-                } else {
-                    self.intakeTempFailCount += 1
-                    if self.intakeTempFailCount >= 3 { self.intakeTempSupported = false; self.log("进气温度 PID 0F 无响应，判定不支持") }
-                }
-            }
-        }
-        if throttleSupported != false {
-            send("0111", timeout: 3) { [weak self] r in
+        case .throttle:
+            send("0111", timeout: throttleSupported == true ? task.timeout : 0.7) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "11"), let v = b.first {
-                    gotAny = true; self.throttlePercent = Int((Double(v) * 100 / 255).rounded()); self.throttleSupported = true; self.throttleFailCount = 0
+                    self.throttlePercent = Int((Double(v) * 100 / 255).rounded())
+                    self.throttleSupported = true; self.throttleFailCount = 0
                 } else {
                     self.throttleFailCount += 1
-                    if self.throttleFailCount >= 3 { self.throttleSupported = false; self.log("节气门 PID 11 无响应，判定不支持") }
+                    if self.throttleFailCount >= 3 { self.throttleSupported = false; self.log("节气门 PID 11 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        } // 相0结束
-        if slowPhase == 1 {
-        if engineLoadSupported != false {
-            send("0104", timeout: 1.2) { [weak self] r in
+        case .fuelRate:
+            enqueueFuelRateELM()
+        case .maf:
+            enqueueMAFELM(recordFuel: false)
+        case .engineLoad:
+            send("0104", timeout: engineLoadSupported == true ? task.timeout : 0.7) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "04"), let v = b.first {
-                    gotAny = true; self.engineLoadPercent = Int((Double(v) * 100 / 255).rounded()); self.engineLoadSupported = true; self.engineLoadFailCount = 0
+                    self.engineLoadPercent = Int((Double(v) * 100 / 255).rounded())
+                    self.engineLoadSupported = true; self.engineLoadFailCount = 0
                 } else {
                     self.engineLoadFailCount += 1
-                    if self.engineLoadFailCount >= 3 { self.engineLoadSupported = false; self.log("发动机负荷 PID 04 无响应，判定不支持") }
+                    if self.engineLoadFailCount >= 3 { self.engineLoadSupported = false; self.log("发动机负荷 PID 04 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        if pedalDSupported != false {
-            send("0149", timeout: 1.2) { [weak self] r in
+        case .acceleratorPedalD:
+            send("0149", timeout: pedalDSupported == true ? task.timeout : 0.7) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "49"), let v = b.first {
-                    gotAny = true; self.pedalDPercent = Int((Double(v) * 100 / 255).rounded()); self.pedalDSupported = true; self.pedalDFailCount = 0
+                    self.pedalDPercent = Int((Double(v) * 100 / 255).rounded())
+                    self.pedalDSupported = true; self.pedalDFailCount = 0
                 } else {
                     self.pedalDFailCount += 1
-                    if self.pedalDFailCount >= 3 { self.pedalDSupported = false; self.log("加速踏板D PID 49 无响应，判定不支持") }
+                    if self.pedalDFailCount >= 3 { self.pedalDSupported = false; self.log("加速踏板D PID 49 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        if pedalESupported != false {
-            send("014A", timeout: 1.2) { [weak self] r in
+        case .acceleratorPedalE:
+            send("014A", timeout: pedalESupported == true ? task.timeout : 0.7) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "4A"), let v = b.first {
-                    gotAny = true; self.pedalEPercent = Int((Double(v) * 100 / 255).rounded()); self.pedalESupported = true; self.pedalEFailCount = 0
+                    self.pedalEPercent = Int((Double(v) * 100 / 255).rounded())
+                    self.pedalESupported = true; self.pedalEFailCount = 0
                 } else {
                     self.pedalEFailCount += 1
-                    if self.pedalEFailCount >= 3 { self.pedalESupported = false; self.log("加速踏板E PID 4A 无响应，判定不支持") }
+                    if self.pedalEFailCount >= 3 { self.pedalESupported = false; self.log("加速踏板E PID 4A 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        if ambientTempSupported != false {
-            send("0146", timeout: 1.2) { [weak self] r in
+        case .batteryVoltage:
+            send("ATRV", timeout: task.timeout) { [weak self] r in
+                if let v = Self.parseVoltage(r) { self?.voltage = v }
+            }
+        case .coolantTemperature:
+            send("0105", timeout: task.timeout) { [weak self] r in
+                if let b = Self.pidBytes(r, pid: "05"), let v = b.first { self?.coolantC = v - 40 }
+            }
+        case .oilTemperature:
+            send("015C", timeout: oilTempSupported == true ? task.timeout : 0.7) { [weak self] r in
                 guard let self else { return }
-                if let b = Self.pidBytes(r, pid: "46"), let v = b.first {
-                    gotAny = true; self.ambientTempC = v - 40; self.ambientTempSupported = true; self.ambientTempFailCount = 0
+                if let b = Self.pidBytes(r, pid: "5C"), let v = b.first {
+                    self.oilTempC = v - 40; self.oilTempSupported = true; self.oilTempFailCount = 0
                 } else {
-                    self.ambientTempFailCount += 1
-                    if self.ambientTempFailCount >= 3 { self.ambientTempSupported = false; self.log("环境温度 PID 46 无响应，判定不支持") }
+                    self.oilTempFailCount += 1
+                    if self.oilTempFailCount >= 3 { self.oilTempSupported = false; self.log("机油温度 PID 5C 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        // 进气压力 0B：连接探测一次复核（原始响应记诊断日志），
-        // 无响应标不支持停发；有响应才转慢轮询
-        if intakePressureSupported == true || !intakePressureProbeDone {
+        case .transmissionTemperature:
+            send("221940", timeout: transTempSupported == true ? task.timeout : 0.7) { [weak self] r in
+                guard let self else { return }
+                let hex = r.uppercased().filter { $0.isHexDigit }
+                if let range = hex.range(of: "621940"),
+                   let v = Int(String(hex[range.upperBound...].prefix(2)), radix: 16) {
+                    self.transTempC = v - 40; self.transTempSupported = true; self.transTempFailCount = 0
+                } else {
+                    self.transTempFailCount += 1
+                    if self.transTempFailCount >= 3 { self.transTempSupported = false; self.log("变速箱油温 221940 连续3次无响应，判定不支持并停发（ELM 未设 TCM 头）") }
+                }
+            }
+        case .intakeTemperature:
+            send("010F", timeout: intakeTempSupported == true ? task.timeout : 0.7) { [weak self] r in
+                guard let self else { return }
+                if let b = Self.pidBytes(r, pid: "0F"), let v = b.first {
+                    self.intakeTempC = v - 40; self.intakeTempSupported = true; self.intakeTempFailCount = 0
+                } else {
+                    self.intakeTempFailCount += 1
+                    if self.intakeTempFailCount >= 3 { self.intakeTempSupported = false; self.log("进气温度 PID 0F 连续3次无响应，判定不支持并停发") }
+                }
+            }
+        case .intakePressure:
             let probing = !intakePressureProbeDone
             intakePressureProbeDone = true
-            send("010B", timeout: 1) { [weak self] r in
+            send("010B", timeout: probing ? 0.7 : task.timeout) { [weak self] r in
                 guard let self else { return }
                 if probing { self.log("进气压力 PID 0B 探测原始响应：\(r.isEmpty ? "（空/超时）" : Self.printable(Data(r.utf8)))") }
                 if let b = Self.pidBytes(r, pid: "0B"), let v = b.first {
-                    gotAny = true; self.intakePressureKPa = Double(v); self.intakePressureSupported = true
+                    self.intakePressureKPa = Double(v); self.intakePressureSupported = true
                 } else if probing {
                     self.intakePressureSupported = false
                     self.log("进气压力 PID 0B 探测无响应，判定不支持，停发")
                 }
             }
+        case .ambientTemperature:
+            send("0146", timeout: ambientTempSupported == true ? task.timeout : 0.7) { [weak self] r in
+                guard let self else { return }
+                if let b = Self.pidBytes(r, pid: "46"), let v = b.first {
+                    self.ambientTempC = v - 40; self.ambientTempSupported = true; self.ambientTempFailCount = 0
+                } else {
+                    self.ambientTempFailCount += 1
+                    if self.ambientTempFailCount >= 3 { self.ambientTempSupported = false; self.log("环境温度 PID 46 连续3次无响应，判定不支持并停发") }
+                }
+            }
+        case .barometricPressure:
+            send("0133", timeout: baroSupported == true ? task.timeout : 0.7) { [weak self] r in
+                guard let self else { return }
+                if let b = Self.pidBytes(r, pid: "33"), let v = b.first {
+                    self.baroKPa = v; self.baroSupported = true; self.baroFailCount = 0
+                    self.applyBoost()
+                } else { self.baroProbeFailed() }
+            }
+        case .fuelLevel:
+            send("012F", timeout: task.timeout) { [weak self] r in
+                guard let self, let b = Self.pidBytes(r, pid: "2F"), let v = b.first else { return }
+                self.recordFuelReading(Double(v) * 100.0 / 255.0)
+            }
+        case .probe:
+            enqueueProbeELM()
         }
-        } // 相1结束
-        if slowPhase == 0, gearProbeDue() {
-            if gearSource != 1 {
-                send("01A4", timeout: 2) { [weak self] r in
-                    guard let self else { return }
-                    if let b = Self.pidBytes(r, pid: "A4"), b.count >= 2, b[0] & 0x01 != 0 {
-                        gotAny = true
-                        self.applyGear(b[1] >> 4, source: 0, raw: r)
-                    } else if self.gearSource == nil {
-                        self.log("档位 01A4 无合理响应，原始：\(r.isEmpty ? "（空/超时）" : r)")
+    }
+
+    private func enqueueFuelRateELM() {
+        if fuelFlowSupported == true || (fuelFlowSupported == nil && !fuelProbeUseMAF) {
+            send("015E", timeout: fuelFlowSupported == true ? PollingTask.fuelRate.timeout : 0.7) { [weak self] r in
+                guard let self else { return }
+                if let b = Self.pidBytes(r, pid: "5E"), b.count >= 2 {
+                    self.fuelFlowSupported = true; self.fuelFlowFailCount = 0
+                    self.recordFuelRate(Double(b[0] * 256 + b[1]) / 20, source: "燃油流量")
+                } else {
+                    self.fuelFlowFailCount += 1
+                    self.fuelProbeUseMAF = true // 下一槽位先试 MAF，不让 5E 探测堵住空气流量
+                    if self.fuelFlowFailCount >= 3 {
+                        self.fuelFlowSupported = false
+                        self.log("燃油流量 PID 5E 连续3次无响应，判定不支持，改 MAF 换算")
                     }
                 }
             }
-            if gearSource != 0 {
-                send("22199A", timeout: 2) { [weak self] r in
-                    guard let self, self.gearSource != 0 else { return }
-                    let hex = r.uppercased().filter { $0.isHexDigit }
-                    if let range = hex.range(of: "62199A"),
-                       let v = Int(String(hex[range.upperBound...].prefix(2)), radix: 16),
-                       (0...10).contains(v) {
-                        gotAny = true
-                        self.applyGear(v, source: 1, raw: r)
-                    } else {
-                        if self.gearSource == nil {
-                            self.log("档位 22199A 无合理响应，原始：\(r.isEmpty ? "（空/超时）" : r)")
-                        }
-                        self.gearProbeFailed()
-                    }
-                }
-            }
+        } else {
+            enqueueMAFELM(recordFuel: true)
         }
-        if slowPhase == 0, manualProbeDue() {
-            for pid in ["221999", "22199B", "22199C", "22199D"] {
-                send(pid, timeout: 2) { [weak self] r in
-                    self?.applyManualProbe(pid: pid, raw: r)
-                }
-            }
-        }
-        send("ATRV", timeout: 3) { [weak self] r in
+    }
+
+    private func enqueueMAFELM(recordFuel: Bool) {
+        send("0110", timeout: mafSupported == true ? PollingTask.maf.timeout : 0.7) { [weak self] r in
             guard let self else { return }
-            if let v = Self.parseVoltage(r) { gotAny = true; self.voltage = v }
-            if gotAny {
-                self.pollFailCycles = 0
-                if self.statusText.contains("无响应") { self.statusText = "已连接 · 实时读取中" }
+            if let b = Self.pidBytes(r, pid: "10"), b.count >= 2 {
+                self.mafSupported = true; self.mafFailCount = 0
+                let gs = Double(b[0] * 256 + b[1]) / 100
+                self.mafGs = gs
+                let now = Date()
+                if self.mafHistory.last.map({ now.timeIntervalSince($0.date) >= 0.9 }) ?? true {
+                    self.mafHistory.append((date: now, gs: gs))
+                    self.mafHistory.removeAll { now.timeIntervalSince($0.date) > 60 }
+                }
+                if recordFuel {
+                    if self.fuelFlowSupported == nil, self.fuelFlowFailCount > 0 {
+                        self.fuelFlowSupported = false
+                        self.log("MAF PID 10 已通且 5E 曾无响应，油耗改 MAF 换算，不再反复探测 5E")
+                    }
+                    self.recordFuelRate(Self.mafToLph(gs), source: "MAF换算")
+                }
             } else {
-                self.pollFailCycles += 1
-                self.log("轮询整轮无有效数据（连续 \(self.pollFailCycles) 轮）")
-                if self.pollFailCycles >= 2 {
-                    self.statusText = "已连接，但 OBD 无响应（看 OBD 诊断日志）"
+                self.mafFailCount += 1
+                if recordFuel, self.fuelFlowSupported == nil { self.fuelProbeUseMAF = false }
+                if self.mafFailCount >= 3 {
+                    self.mafSupported = false
+                    self.log("MAF PID 10 连续3次无响应，判定不支持并停发")
                 }
             }
         }
-        return true
+    }
+
+    private func enqueueGearELM() {
+        let source = gearRequestSource()
+        let timeout = PollingTask.gear.timeout
+        switch source {
+        case 2:
+            send("221B30", timeout: timeout) { [weak self] r in
+                guard let self else { return }
+                let hex = r.uppercased().filter { $0.isHexDigit }
+                if let range = hex.range(of: "621B30"),
+                   let v = Int(String(hex[range.upperBound...].prefix(2)), radix: 16) {
+                    self.applyGearSelector(v, raw: r)
+                } else {
+                    if self.gearSource == nil { self.log("换挡杆位置 221B30 无合理响应，原始：\(r.isEmpty ? "（空/超时）" : r)") }
+                    self.noteGearRequestFailed(source: 2)
+                }
+            }
+        case 0:
+            send("01A4", timeout: timeout) { [weak self] r in
+                guard let self else { return }
+                if let b = Self.pidBytes(r, pid: "A4"), b.count >= 2, b[0] & 0x01 != 0 {
+                    self.applyGear(b[1] >> 4, source: 0, raw: r)
+                } else {
+                    if self.gearSource == nil { self.log("挡位 01A4 无合理响应，原始：\(r.isEmpty ? "（空/超时）" : r)") }
+                    self.noteGearRequestFailed(source: 0)
+                }
+            }
+        default:
+            send("22199A", timeout: timeout) { [weak self] r in
+                guard let self else { return }
+                let hex = r.uppercased().filter { $0.isHexDigit }
+                if let range = hex.range(of: "62199A"),
+                   let v = Int(String(hex[range.upperBound...].prefix(2)), radix: 16),
+                   (0...10).contains(v) {
+                    self.applyGear(v, source: 1, raw: r)
+                } else {
+                    if self.gearSource == nil { self.log("挡位 22199A 无合理响应，原始：\(r.isEmpty ? "（空/超时）" : r)") }
+                    self.noteGearRequestFailed(source: 1)
+                }
+            }
+        }
+    }
+
+    private func enqueueProbeELM() {
+        if freezeFrameProbePending {
+            freezeFrameProbePending = false
+            probeFreezeFrameELM()
+            return
+        }
+        guard manualProbeIndex < 4 else { return }
+        let pid = ["221999", "22199B", "22199C", "22199D"][manualProbeIndex]
+        manualProbeIndex += 1
+        send(pid, timeout: 0.7) { [weak self] r in
+            self?.applyManualProbe(pid: pid, raw: r)
+        }
     }
 
     /// 清除故障码 Mode 04（UI 已二次确认），清后自动重读确认
@@ -1577,15 +1686,16 @@ final class OBDManager: NSObject, ObservableObject {
         }
     }
 
-    /// 诊断链让出（缺陷 D）：Mode 之间先入队转速/车速快请求，
+    /// 诊断链让出：Mode 之间先入队挡位/转速/车速快请求，
     /// 串行队列不变、不并发，核心参数不被整条诊断链长期阻塞。
     private func enqueueFastPollELM() {
-        send("010C", timeout: 0.6) { [weak self] r in
+        enqueueGearELM()
+        send("010C", timeout: PollingTask.engineRPM.timeout) { [weak self] r in
             if let b = Self.pidBytes(r, pid: "0C"), b.count >= 2 {
                 self?.rpm = (b[0] * 256 + b[1]) / 4; self?.noteEcuData()
             }
         }
-        send("010D", timeout: 0.6) { [weak self] r in
+        send("010D", timeout: PollingTask.vehicleSpeed.timeout) { [weak self] r in
             if let b = Self.pidBytes(r, pid: "0D"), let v = b.first {
                 self?.speedKmh = v; self?.noteEcuData()
             }
@@ -1641,7 +1751,7 @@ final class OBDManager: NSObject, ObservableObject {
                         self.diagnosticStatus = parsed01 // 失败清旧值，不冒充当前
                         self.diagResult("pid01", responded: !r1.isEmpty, parsed: parsed01 != nil,
                                         error: parsed01 == nil ? "PID01 无响应/解析失败" : nil)
-                        self.probeFreezeFrameELM()
+                        self.freezeFrameProbePending = true
                         self.applyDTCResult(stored: stored, pending: pending, permanent: permanent)
                     }
                 }
@@ -1747,7 +1857,7 @@ final class OBDManager: NSObject, ObservableObject {
         guard !freezeFrameProbeDone else { return }
         freezeFrameProbeDone = true
         diagAttempt("mode02")
-        send("020C00", timeout: 4) { [weak self] r in
+        send("020C00", timeout: 0.7) { [weak self] r in
             self?.log("冻结帧探测 020C00 原始响应：\(r.isEmpty ? "（空/超时）" : Self.printable(Data(r.utf8)))（帧结构未验证，不解析）")
             // 只探测：parsed=false、supported 保持未知，不冒充解析成功
             self?.diagResult("mode02", responded: !r.isEmpty, parsed: false,
@@ -1916,9 +2026,12 @@ extension OBDManager: CBCentralManagerDelegate {
         lastEcuDataAt = nil; ecuAsleep = false; pollFailCycles = 0
         oilTempC = nil; oilTempSupported = nil; transTempC = nil; transTempSupported = nil
         oilTempFailCount = 0; transTempFailCount = 0; transTempVariant = 0; clearingDTCs = false
-        gearValue = nil; gearSource = nil; gearFailRounds = 0; gearRetryCooldown = 0
-        gearSourceText = "推断（未探到档位 PID）"
-        manualMode = nil; manualProbeDone = false
+        gearValue = nil; gearSelectorValue = nil; gearSampleAt = nil; gearSelectorSampleAt = nil
+        gearSource = nil; gearProbeCursor = 0; gearFailRounds = 0; gearKnownFailCount = 0
+        nextGearProbeAt = Date.distantPast
+        gearSourceText = "未探到挡位 PID"
+        manualMode = nil; manualProbeIndex = 0; bitmapProbeIndex = 0
+        pollingScheduler.reset(); pollingStartedAt = nil; freezeFrameProbePending = false
         boostBar = nil; boostSupported = nil; manifoldKPa = nil; baroKPa = nil
         baroSupported = nil; boostFailCount = 0; baroFailCount = 0
         boostBitmapLogged = false; boostDidSupported = nil; boostDidFailCount = 0; boostDidSkipRounds = 0; boostDidVariant = 0
@@ -1932,7 +2045,7 @@ extension OBDManager: CBCentralManagerDelegate {
         freezeFrameProbeDone = false
         fuelRateLph = nil; fuelRateSource = nil
         fuelFlowSupported = nil; mafSupported = nil
-        fuelFlowFailCount = 0; mafFailCount = 0
+        fuelFlowFailCount = 0; mafFailCount = 0; fuelProbeUseMAF = false
         lastFuelRate = nil; lastFuelRateAt = nil
         dtcs = []; dtcChecked = false; dtcStatusText = "未读取"
         storedDTCs = []; pendingDTCs = []; permanentDTCs = []; permanentDTCChecked = false
@@ -2596,284 +2709,297 @@ extension OBDManager {
 
     // MARK: AD20 轮询 / 故障码
 
+    /// AD20 优先级轮询：与 ELM 共用同一调度策略，挡位/转速/车速优先，
+    /// 每轮最多 1 个次要请求，慢 PID 不再整批排队。
     @discardableResult
-    func ad20PollOnce(slowPhase: Int? = 0) -> Bool {
+    func ad20PollOnce() -> Bool {
         guard initDone, elmReady, ad20Current == nil, ad20Queue.isEmpty, ad20ProtocolIndex >= 0 else { return false }
         let proto = Self.ad20Protocols[ad20ProtocolIndex]
-        var gotAny = false
-        func pid(_ p: UInt8, timeout: Double = 2.5, onInvalid: (() -> Void)? = nil,
+        let tasks = pollingScheduler.select(now: Date(), available: availablePollingTasks(now: Date()))
+        guard !tasks.isEmpty else { return false }
+        for task in tasks { enqueueAD20Task(task, proto: proto) }
+        return true
+    }
+
+    private func enqueueAD20Task(_ task: PollingTask, proto: AD20Protocol) {
+        func pid(_ p: UInt8, timeout: Double, onInvalid: (() -> Void)? = nil,
                  _ apply: @escaping ([UInt8]) -> Void) {
             ad20EcuRequest(proto: proto, mode: 0x01, pid: p, timeout: timeout) { frame in
                 guard let frame, let b = Self.ad20PidBytes(frame, pid: p) else { onInvalid?(); return }
-                gotAny = true
                 apply(b)
             }
         }
-        pid(0x0C, timeout: 0.6, onInvalid: { [weak self] in self?.noteFieldInvalid("engine_rpm") }) { [weak self] b in
-            if b.count >= 2 { self?.rpm = (Int(b[0]) * 256 + Int(b[1])) / 4; self?.noteEcuData() }
-            else { self?.noteFieldInvalid("engine_rpm") }
-        }
-        pid(0x0D, timeout: 0.6, onInvalid: { [weak self] in self?.noteFieldInvalid("vehicle_speed") }) { [weak self] b in
-            if let v = b.first { self?.speedKmh = Int(v); self?.noteEcuData() }
-            else { self?.noteFieldInvalid("vehicle_speed") }
-        }
-        guard let slowPhase else { return true }
-        if slowPhase == 0 {
-        pid(0x05) { [weak self] b in if let v = b.first { self?.coolantC = Int(v) - 40 } }
-        pid(0x2F) { [weak self] b in
-            guard let self, let v = b.first else { return }
-            self.recordFuelReading(Double(v) * 100.0 / 255.0)
-        }
-        // 实测油耗：PID 5E 燃油流量优先，探明不支持改 MAF PID 10 换算
-        if fuelFlowSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x5E) { [weak self] frame in
+        switch task {
+        case .gear:
+            enqueueGearAD20(proto)
+        case .engineRPM:
+            pid(0x0C, timeout: task.timeout,
+                onInvalid: { [weak self] in self?.noteFieldInvalid("engine_rpm") }) { [weak self] b in
+                if b.count >= 2 {
+                    self?.rpm = (Int(b[0]) * 256 + Int(b[1])) / 4
+                    self?.noteEcuData(); self?.notePollingSuccess()
+                } else { self?.noteFieldInvalid("engine_rpm") }
+            }
+        case .vehicleSpeed:
+            pid(0x0D, timeout: task.timeout,
+                onInvalid: { [weak self] in self?.noteFieldInvalid("vehicle_speed") }) { [weak self] b in
+                if let v = b.first {
+                    self?.speedKmh = Int(v)
+                    self?.noteEcuData(); self?.notePollingSuccess()
+                } else { self?.noteFieldInvalid("vehicle_speed") }
+            }
+        case .throttle:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x11,
+                           timeout: throttleSupported == true ? task.timeout : 0.7) { [weak self] frame in
                 guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x5E), b.count >= 2 {
-                    gotAny = true
-                    self.fuelFlowSupported = true; self.fuelFlowFailCount = 0
-                    self.recordFuelRate(Double(Int(b[0]) * 256 + Int(b[1])) / 20, source: "燃油流量")
+                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x11), let v = b.first {
+                    self.throttlePercent = Int((Double(v) * 100 / 255).rounded())
+                    self.throttleSupported = true; self.throttleFailCount = 0
                 } else {
-                    self.fuelFlowFailCount += 1
-                    if self.fuelFlowFailCount >= 1 { // 连接探一次失败即停发改MAF，不再每轮2.5s超时
-                        self.fuelFlowSupported = false
-                        self.log("燃油流量 PID 5E 无响应，判定不支持，改 MAF 换算")
-                    }
+                    self.throttleFailCount += 1
+                    if self.throttleFailCount >= 3 { self.throttleSupported = false; self.log("节气门 PID 11 连续3次无响应，判定不支持并停发") }
                 }
             }
-        } else if mafSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x10) { [weak self] frame in
+        case .fuelRate:
+            enqueueFuelRateAD20(proto)
+        case .maf:
+            enqueueMAFAD20(proto, recordFuel: false)
+        case .engineLoad:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x04,
+                           timeout: engineLoadSupported == true ? task.timeout : 0.7) { [weak self] frame in
                 guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x10), b.count >= 2 {
-                    gotAny = true
-                    self.mafSupported = true; self.mafFailCount = 0
-                    let gs = Double(Int(b[0]) * 256 + Int(b[1])) / 100
-                    self.mafGs = gs
-                    let now = Date()
-                    if self.mafHistory.last.map({ now.timeIntervalSince($0.date) >= 0.9 }) ?? true {
-                        self.mafHistory.append((date: now, gs: gs))
-                        self.mafHistory.removeAll { now.timeIntervalSince($0.date) > 60 }
-                    }
-                    self.recordFuelRate(Self.mafToLph(gs), source: "MAF换算")
+                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x04), let v = b.first {
+                    self.engineLoadPercent = Int((Double(v) * 100 / 255).rounded())
+                    self.engineLoadSupported = true; self.engineLoadFailCount = 0
                 } else {
-                    self.mafFailCount += 1
-                    if self.mafFailCount >= 3 {
-                        self.mafSupported = false
-                        self.log("MAF PID 10 无响应，实测油耗不可用（行程回退估算）")
-                    }
+                    self.engineLoadFailCount += 1
+                    if self.engineLoadFailCount >= 3 { self.engineLoadSupported = false; self.log("发动机负荷 PID 04 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        if oilTempSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x5C) { [weak self] frame in
+        case .acceleratorPedalD:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x49,
+                           timeout: pedalDSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                guard let self else { return }
+                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x49), let v = b.first {
+                    self.pedalDPercent = Int((Double(v) * 100 / 255).rounded())
+                    self.pedalDSupported = true; self.pedalDFailCount = 0
+                } else {
+                    self.pedalDFailCount += 1
+                    if self.pedalDFailCount >= 3 { self.pedalDSupported = false; self.log("加速踏板D PID 49 连续3次无响应，判定不支持并停发") }
+                }
+            }
+        case .acceleratorPedalE:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x4A,
+                           timeout: pedalESupported == true ? task.timeout : 0.7) { [weak self] frame in
+                guard let self else { return }
+                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x4A), let v = b.first {
+                    self.pedalEPercent = Int((Double(v) * 100 / 255).rounded())
+                    self.pedalESupported = true; self.pedalEFailCount = 0
+                } else {
+                    self.pedalEFailCount += 1
+                    if self.pedalEFailCount >= 3 { self.pedalESupported = false; self.log("加速踏板E PID 4A 连续3次无响应，判定不支持并停发") }
+                }
+            }
+        case .batteryVoltage:
+            // 电瓶电压走 PID 42（控制模块电压），6002 电压参数未扒清不编
+            pid(0x42, timeout: task.timeout) { [weak self] b in
+                if b.count >= 2 {
+                    self?.voltage = Double(Int(b[0]) * 256 + Int(b[1])) / 1000.0
+                }
+            }
+        case .coolantTemperature:
+            pid(0x05, timeout: task.timeout) { [weak self] b in
+                if let v = b.first { self?.coolantC = Int(v) - 40 }
+            }
+        case .oilTemperature:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x5C,
+                           timeout: oilTempSupported == true ? task.timeout : 0.7) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x5C), let v = b.first {
                     self.oilTempC = Int(v) - 40; self.oilTempSupported = true; self.oilTempFailCount = 0
                 } else {
                     self.oilTempFailCount += 1
-                    if self.oilTempFailCount >= 3 {
-                        self.oilTempSupported = false
-                        self.log("机油温度 PID 5C 无响应，判定不支持")
-                    }
+                    if self.oilTempFailCount >= 3 { self.oilTempSupported = false; self.log("机油温度 PID 5C 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        if transTempSupported != false {
+        case .transmissionTemperature:
             ad20PollTransTemp(proto)
-        }
-        // 增压：0B连接探一次，失败停发（位图0100=BE5FA813证不支持）；
-        // GM厂家DID 2220E3（OBDb CT5_BP_ACT，kPa=val/100）每慢轮询探（1s超时），
-        // 物理地址DA11与功能广播DB33交替试（221940广播通），原始帧记诊断日志；
-        // 连续10次不通降为每10慢轮询探一次，通了记住地址每慢轮询轮询。
-        if false { // 增压已移除，不再请求 2220E3
-            let variant = boostDidVariant
-            let target: UInt8? = variant == 0
-                ? (proto.kind == .canExt ? 0x11 : (proto.kind == .canStd ? 0xE0 : nil))
-                : nil
-            let addr = variant == 0 ? "物理DA11" : "广播DB33"
-            ad20EcuRaw(proto: proto, body: [0x22, 0x20, 0xE3], expect: [0x62, 0x20, 0xE3],
-                       target: target, timeout: 1) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let idx = Self.findSeq(frame, [0x62, 0x20, 0xE3]), idx + 4 < frame.count {
-                    gotAny = true
-                    let v = Int(frame[idx + 3]) * 256 + Int(frame[idx + 4])
-                    self.applyBoostDid(kPa: Double(v) / 100, raw: Self.hex(Data(frame)), addr: addr)
-                } else {
-                    self.applyBoostDid(kPa: -1, raw: frame.map { Self.hex(Data($0)) } ?? "", addr: addr)
-                }
-            }
-        } else if false { // 增压已移除，不再请求 010B
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0B, timeout: 1) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x0B), let v = b.first {
-                    gotAny = true; self.manifoldKPa = Double(v); self.applyBoost()
-                } else { self.boostProbeFailed() }
-            }
-        }
-        if baroSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x33) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x33), let v = b.first {
-                    gotAny = true; self.baroKPa = Int(v); self.baroSupported = true; self.baroFailCount = 0
-                    self.applyBoost()
-                } else { self.baroProbeFailed() }
-            }
-        }
-        if intakeTempSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0F) { [weak self] frame in
+        case .intakeTemperature:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0F,
+                           timeout: intakeTempSupported == true ? task.timeout : 0.7) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x0F), let v = b.first {
-                    gotAny = true; self.intakeTempC = Int(v) - 40; self.intakeTempSupported = true; self.intakeTempFailCount = 0
+                    self.intakeTempC = Int(v) - 40; self.intakeTempSupported = true; self.intakeTempFailCount = 0
                 } else {
                     self.intakeTempFailCount += 1
-                    if self.intakeTempFailCount >= 3 { self.intakeTempSupported = false; self.log("进气温度 PID 0F 无响应，判定不支持") }
+                    if self.intakeTempFailCount >= 3 { self.intakeTempSupported = false; self.log("进气温度 PID 0F 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        if throttleSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x11) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x11), let v = b.first {
-                    gotAny = true; self.throttlePercent = Int((Double(v) * 100 / 255).rounded()); self.throttleSupported = true; self.throttleFailCount = 0
-                } else {
-                    self.throttleFailCount += 1
-                    if self.throttleFailCount >= 3 { self.throttleSupported = false; self.log("节气门 PID 11 无响应，判定不支持") }
-                }
-            }
-        }
-        } // 相0结束
-        if slowPhase == 1 {
-        if engineLoadSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x04, timeout: 1.2) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x04), let v = b.first {
-                    gotAny = true; self.engineLoadPercent = Int((Double(v) * 100 / 255).rounded()); self.engineLoadSupported = true; self.engineLoadFailCount = 0
-                } else {
-                    self.engineLoadFailCount += 1
-                    if self.engineLoadFailCount >= 3 { self.engineLoadSupported = false; self.log("发动机负荷 PID 04 无响应，判定不支持") }
-                }
-            }
-        }
-        if pedalDSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x49, timeout: 1.2) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x49), let v = b.first {
-                    gotAny = true; self.pedalDPercent = Int((Double(v) * 100 / 255).rounded()); self.pedalDSupported = true; self.pedalDFailCount = 0
-                } else {
-                    self.pedalDFailCount += 1
-                    if self.pedalDFailCount >= 3 { self.pedalDSupported = false; self.log("加速踏板D PID 49 无响应，判定不支持") }
-                }
-            }
-        }
-        if pedalESupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x4A, timeout: 1.2) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x4A), let v = b.first {
-                    gotAny = true; self.pedalEPercent = Int((Double(v) * 100 / 255).rounded()); self.pedalESupported = true; self.pedalEFailCount = 0
-                } else {
-                    self.pedalEFailCount += 1
-                    if self.pedalEFailCount >= 3 { self.pedalESupported = false; self.log("加速踏板E PID 4A 无响应，判定不支持") }
-                }
-            }
-        }
-        if ambientTempSupported != false {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x46, timeout: 1.2) { [weak self] frame in
-                guard let self else { return }
-                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x46), let v = b.first {
-                    gotAny = true; self.ambientTempC = Int(v) - 40; self.ambientTempSupported = true; self.ambientTempFailCount = 0
-                } else {
-                    self.ambientTempFailCount += 1
-                    if self.ambientTempFailCount >= 3 { self.ambientTempSupported = false; self.log("环境温度 PID 46 无响应，判定不支持") }
-                }
-            }
-        }
-        // 进气压力 0B：连接探测一次复核（原始帧记诊断日志），
-        // 无响应标不支持停发；有响应才转慢轮询
-        if intakePressureSupported == true || !intakePressureProbeDone {
+        case .intakePressure:
             let probing = !intakePressureProbeDone
             intakePressureProbeDone = true
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0B, timeout: 1) { [weak self] frame in
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0B,
+                           timeout: probing ? 0.7 : task.timeout) { [weak self] frame in
                 guard let self else { return }
                 if probing { self.log("进气压力 PID 0B 探测原始帧：\(frame.map { Self.hex(Data($0)) } ?? "（无响应）")") }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x0B), let v = b.first {
-                    gotAny = true; self.intakePressureKPa = Double(v); self.intakePressureSupported = true
+                    self.intakePressureKPa = Double(v); self.intakePressureSupported = true
                 } else if probing {
                     self.intakePressureSupported = false
                     self.log("进气压力 PID 0B 探测无响应，判定不支持，停发")
                 }
             }
-        }
-        } // 相1结束
-        if slowPhase == 0, !boostBitmapLogged {
-            boostBitmapLogged = true
-            for bp: UInt8 in [0x00, 0x20, 0x40, 0x60] {
-                ad20EcuRequest(proto: proto, mode: 0x01, pid: bp) { [weak self] frame in
-                    self?.log("支持PID位图 01\(String(format: "%02X", bp)) 原始响应：\(frame.map { Self.hex(Data($0)) } ?? "（空/超时）")")
+        case .ambientTemperature:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x46,
+                           timeout: ambientTempSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                guard let self else { return }
+                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x46), let v = b.first {
+                    self.ambientTempC = Int(v) - 40; self.ambientTempSupported = true; self.ambientTempFailCount = 0
+                } else {
+                    self.ambientTempFailCount += 1
+                    if self.ambientTempFailCount >= 3 { self.ambientTempSupported = false; self.log("环境温度 PID 46 连续3次无响应，判定不支持并停发") }
                 }
             }
-        }
-        if slowPhase == 0, gearProbeDue() {
-            ad20PollGear(proto)
-        }
-        if slowPhase == 0, manualProbeDue() {
-            let target: UInt8? = proto.kind == .canExt ? 0x18 : (proto.kind == .canStd ? 0xE2 : nil)
-            for lo: UInt8 in [0x99, 0x9B, 0x9C, 0x9D] {
-                ad20EcuRaw(proto: proto, body: [0x22, 0x19, lo], expect: [0x62, 0x19, lo],
-                           target: target, timeout: 1.5) { [weak self] frame in
-                    self?.applyManualProbe(pid: String(format: "2219%02X", lo),
-                                           raw: frame.map { Self.hex(Data($0)) } ?? "")
-                }
+        case .barometricPressure:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x33,
+                           timeout: baroSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                guard let self else { return }
+                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x33), let v = b.first {
+                    self.baroKPa = Int(v); self.baroSupported = true; self.baroFailCount = 0
+                    self.applyBoost()
+                } else { self.baroProbeFailed() }
             }
-        }
-        // 电瓶电压走 PID 42（控制模块电压），6002 电压参数未扒清不编
-        ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x42) { [weak self] frame in
-            guard let self else { return }
-            if let frame, let b = Self.ad20PidBytes(frame, pid: 0x42), b.count >= 2 {
-                gotAny = true
-                self.voltage = Double(Int(b[0]) * 256 + Int(b[1])) / 1000.0
+        case .fuelLevel:
+            pid(0x2F, timeout: task.timeout) { [weak self] b in
+                guard let self, let v = b.first else { return }
+                self.recordFuelReading(Double(v) * 100.0 / 255.0)
             }
-            if gotAny {
-                self.pollFailCycles = 0
-                if self.statusText.contains("无响应") { self.statusText = "已连接 · 实时读取中（AD20）" }
-            } else {
-                self.pollFailCycles += 1
-                self.log("AD20 轮询整轮无有效数据（连续 \(self.pollFailCycles) 轮）")
-                if self.pollFailCycles >= 2 {
-                    self.statusText = "已连接，但 ECU 无响应（看 OBD 诊断日志）"
-                }
-            }
+        case .probe:
+            enqueueProbeAD20(proto)
         }
-        return true
     }
 
-    /// 档位两路探测（AD20）：01A4 功能广播 + 22199A TCM 物理地址（CAN29 DA18 / CAN11 07E2，
-    /// 与变速箱油温同路）。已通一路后只轮询那一路。
-    private func ad20PollGear(_ proto: AD20Protocol) {
-        if gearSource != 1 {
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0xA4, timeout: 1.5) { [weak self] frame in
+    private func enqueueFuelRateAD20(_ proto: AD20Protocol) {
+        if fuelFlowSupported == true || (fuelFlowSupported == nil && !fuelProbeUseMAF) {
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x5E,
+                           timeout: fuelFlowSupported == true ? PollingTask.fuelRate.timeout : 0.7) { [weak self] frame in
+                guard let self else { return }
+                if let frame, let b = Self.ad20PidBytes(frame, pid: 0x5E), b.count >= 2 {
+                    self.fuelFlowSupported = true; self.fuelFlowFailCount = 0
+                    self.recordFuelRate(Double(Int(b[0]) * 256 + Int(b[1])) / 20, source: "燃油流量")
+                } else {
+                    self.fuelFlowFailCount += 1
+                    self.fuelProbeUseMAF = true
+                    if self.fuelFlowFailCount >= 3 {
+                        self.fuelFlowSupported = false
+                        self.log("燃油流量 PID 5E 连续3次无响应，判定不支持，改 MAF 换算")
+                    }
+                }
+            }
+        } else {
+            enqueueMAFAD20(proto, recordFuel: true)
+        }
+    }
+
+    private func enqueueMAFAD20(_ proto: AD20Protocol, recordFuel: Bool) {
+        ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x10,
+                       timeout: mafSupported == true ? PollingTask.maf.timeout : 0.7) { [weak self] frame in
+            guard let self else { return }
+            if let frame, let b = Self.ad20PidBytes(frame, pid: 0x10), b.count >= 2 {
+                self.mafSupported = true; self.mafFailCount = 0
+                let gs = Double(Int(b[0]) * 256 + Int(b[1])) / 100
+                self.mafGs = gs
+                let now = Date()
+                if self.mafHistory.last.map({ now.timeIntervalSince($0.date) >= 0.9 }) ?? true {
+                    self.mafHistory.append((date: now, gs: gs))
+                    self.mafHistory.removeAll { now.timeIntervalSince($0.date) > 60 }
+                }
+                if recordFuel {
+                    if self.fuelFlowSupported == nil, self.fuelFlowFailCount > 0 {
+                        self.fuelFlowSupported = false
+                        self.log("MAF PID 10 已通且 5E 曾无响应，油耗改 MAF 换算，不再反复探测 5E")
+                    }
+                    self.recordFuelRate(Self.mafToLph(gs), source: "MAF换算")
+                }
+            } else {
+                self.mafFailCount += 1
+                if recordFuel, self.fuelFlowSupported == nil { self.fuelProbeUseMAF = false }
+                if self.mafFailCount >= 3 {
+                    self.mafSupported = false
+                    self.log("MAF PID 10 连续3次无响应，判定不支持并停发")
+                }
+            }
+        }
+    }
+
+    /// 挡位单请求：已知来源只读该路；未知时每轮只探一路，依次
+    /// 221B30（TCM 物理地址）-> 01A4 -> 22199A（TCM 物理地址）。
+    private func enqueueGearAD20(_ proto: AD20Protocol) {
+        let source = gearRequestSource()
+        let timeout = PollingTask.gear.timeout
+        let tcmTarget: UInt8? = proto.kind == .canExt ? 0x18 : (proto.kind == .canStd ? 0xE2 : nil)
+        switch source {
+        case 2:
+            ad20EcuRaw(proto: proto, body: [0x22, 0x1B, 0x30], expect: [0x62, 0x1B, 0x30],
+                       target: tcmTarget, timeout: timeout) { [weak self] frame in
+                guard let self else { return }
+                if let frame, let idx = Self.findSeq(frame, [0x62, 0x1B, 0x30]),
+                   idx + 3 < frame.count {
+                    self.applyGearSelector(Int(frame[idx + 3]), raw: Self.hex(Data(frame)))
+                } else {
+                    if self.gearSource == nil { self.log("换挡杆位置 221B30 无合理响应，原始帧：\(frame.map { Self.hex(Data($0)) } ?? "（超时）")") }
+                    self.noteGearRequestFailed(source: 2)
+                }
+            }
+        case 0:
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: 0xA4, timeout: timeout) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0xA4), b.count >= 2,
                    b[0] & 0x01 != 0 {
                     self.applyGear(Int(b[1] >> 4), source: 0, raw: Self.hex(Data(frame)))
-                } else if self.gearSource == nil {
-                    self.log("档位 01A4 无合理响应\(frame.map { "，原始帧：" + Self.hex(Data($0)) } ?? "（超时）")")
+                } else {
+                    if self.gearSource == nil { self.log("挡位 01A4 无合理响应，原始帧：\(frame.map { Self.hex(Data($0)) } ?? "（超时）")") }
+                    self.noteGearRequestFailed(source: 0)
                 }
             }
-        }
-        if gearSource != 0 {
-            let target: UInt8? = proto.kind == .canExt ? 0x18 : (proto.kind == .canStd ? 0xE2 : nil)
+        default:
             ad20EcuRaw(proto: proto, body: [0x22, 0x19, 0x9A], expect: [0x62, 0x19, 0x9A],
-                       target: target, timeout: 1.5) { [weak self] frame in
-                guard let self, self.gearSource != 0 else { return }
+                       target: tcmTarget, timeout: timeout) { [weak self] frame in
+                guard let self else { return }
                 if let frame, let idx = Self.findSeq(frame, [0x62, 0x19, 0x9A]),
                    idx + 3 < frame.count, (0...10).contains(Int(frame[idx + 3])) {
                     self.applyGear(Int(frame[idx + 3]), source: 1, raw: Self.hex(Data(frame)))
                 } else {
-                    if self.gearSource == nil {
-                        self.log("档位 22199A 无合理响应\(frame.map { "，原始帧：" + Self.hex(Data($0)) } ?? "（超时）")")
-                    }
-                    self.gearProbeFailed()
+                    if self.gearSource == nil { self.log("挡位 22199A 无合理响应，原始帧：\(frame.map { Self.hex(Data($0)) } ?? "（超时）")") }
+                    self.noteGearRequestFailed(source: 1)
                 }
             }
+        }
+    }
+
+    private func enqueueProbeAD20(_ proto: AD20Protocol) {
+        if freezeFrameProbePending {
+            freezeFrameProbePending = false
+            probeFreezeFrameAD20(proto)
+            return
+        }
+        if bitmapProbeIndex < 4 {
+            let bp: UInt8 = [0x00, 0x20, 0x40, 0x60][bitmapProbeIndex]
+            bitmapProbeIndex += 1
+            if bitmapProbeIndex >= 4 { boostBitmapLogged = true }
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: bp, timeout: 0.7) { [weak self] frame in
+                self?.log("支持PID位图 01\(String(format: "%02X", bp)) 原始响应：\(frame.map { Self.hex(Data($0)) } ?? "（空/超时）")")
+            }
+            return
+        }
+        guard manualProbeIndex < 4 else { return }
+        let lo: UInt8 = [0x99, 0x9B, 0x9C, 0x9D][manualProbeIndex]
+        manualProbeIndex += 1
+        let target: UInt8? = proto.kind == .canExt ? 0x18 : (proto.kind == .canStd ? 0xE2 : nil)
+        ad20EcuRaw(proto: proto, body: [0x22, 0x19, lo], expect: [0x62, 0x19, lo],
+                   target: target, timeout: 0.7) { [weak self] frame in
+            self?.applyManualProbe(pid: String(format: "2219%02X", lo),
+                                   raw: frame.map { Self.hex(Data($0)) } ?? "")
         }
     }
 
@@ -2882,7 +3008,7 @@ extension OBDManager {
         let variant = transTempVariant
         let target: UInt8? = variant == 0 ? nil : (proto.kind == .canExt ? 0x18 : 0xE2)
         ad20EcuRaw(proto: proto, body: [0x22, 0x19, 0x40], expect: [0x62, 0x19, 0x40],
-                   target: target, timeout: 2.5) { [weak self] frame in
+                   target: target, timeout: transTempSupported == true ? PollingTask.transmissionTemperature.timeout : 0.7) { [weak self] frame in
             guard let self else { return }
             if let frame, let idx = Self.findSeq(frame, [0x62, 0x19, 0x40]), idx + 3 < frame.count {
                 let v = Int(frame[idx + 3]) - 40
@@ -2916,7 +3042,7 @@ extension OBDManager {
         freezeFrameProbeDone = true
         diagAttempt("mode02")
         ad20EcuRaw(proto: proto, body: [0x02, 0x0C, 0x00], expect: [0x42, 0x0C],
-                   target: nil, timeout: 4) { [weak self] frame in
+                   target: nil, timeout: 0.7) { [weak self] frame in
             self?.log("冻结帧探测 020C00 原始帧：\(frame.map { Self.hex(Data($0)) } ?? "（无响应）")（帧结构未验证，不解析）")
             self?.diagResult("mode02", responded: frame != nil, parsed: false,
                              error: "BLOCKED：冻结帧帧结构未真机验证，仅探测记录原始响应")
@@ -2950,14 +3076,15 @@ extension OBDManager {
         }
     }
 
-    /// 诊断链让出（缺陷 D，AD20）：Mode 之间先入队转速/车速。
+    /// 诊断链让出（AD20）：Mode 之间先入队挡位/转速/车速。
     private func enqueueFastPollAD20(_ proto: AD20Protocol) {
-        ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0C, timeout: 0.6) { [weak self] frame in
+        enqueueGearAD20(proto)
+        ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0C, timeout: PollingTask.engineRPM.timeout) { [weak self] frame in
             if let frame, let b = Self.ad20PidBytes(frame, pid: 0x0C), b.count >= 2 {
                 self?.rpm = (Int(b[0]) * 256 + Int(b[1])) / 4; self?.noteEcuData()
             }
         }
-        ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0D, timeout: 0.6) { [weak self] frame in
+        ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0D, timeout: PollingTask.vehicleSpeed.timeout) { [weak self] frame in
             if let frame, let b = Self.ad20PidBytes(frame, pid: 0x0D), let v = b.first {
                 self?.speedKmh = Int(v); self?.noteEcuData()
             }
@@ -3013,7 +3140,7 @@ extension OBDManager {
                         self.diagnosticStatus = parsed01 // 失败清旧值，不冒充当前
                         self.diagResult("pid01", responded: frame1 != nil, parsed: parsed01 != nil,
                                         error: parsed01 == nil ? "PID01 无响应/解析失败" : nil)
-                        self.probeFreezeFrameAD20(proto)
+                        self.freezeFrameProbePending = true
                         self.applyDTCResult(stored: stored, pending: pending, permanent: permanent)
                     }
                 }

@@ -34,8 +34,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.afu.apex
         PRODUCT_NAME: APEX
-        MARKETING_VERSION: "1.0.5"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0.6"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -50,6 +50,7 @@ targets:
     sources:
       - path: ApexTests
       - path: Apex/Core/BLESessionState.swift
+      - path: Apex/Core/PollingPolicy.swift
     dependencies:
       - target: Apex
     settings:
