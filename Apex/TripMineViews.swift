@@ -21,6 +21,7 @@ struct TripView: View {
                             .buttonStyle(.plain)
                     }
                     weekStats
+                    totalStats
                     ForEach(trips.prefix(10)) { trip in
                         NavigationLink { TripDetailView(trip: trip) } label: { tripRow(trip) }
                             .buttonStyle(.plain)
@@ -100,7 +101,7 @@ struct TripView: View {
         reload()
     }
 
-    private func reload() { trips = TripMerger.merge(TripDatabase.shared.allTrips(limit: 200)) }
+    private func reload() { trips = TripMerger.merge(TripDatabase.shared.allTrips(limit: 10000)) }
 
     private func latestCard(_ t: LocalTrip) -> some View {
         GlassCard {
@@ -145,6 +146,64 @@ struct TripView: View {
                 }
             }
         }
+    }
+
+    /// 累计四卡（照截图）：合并去重后全部行程汇总；油耗/耗油无实测显 --，不估算
+    private var totalStats: some View {
+        let totalKm = trips.reduce(0) { $0 + ($1.distanceKm ?? 0) }
+        let hasKm = trips.contains { $0.distanceKm != nil }
+        let totalSec = trips.reduce(0) { $0 + ($1.durationSec ?? 0) }
+        let hasDuration = trips.contains { $0.durationSec != nil }
+        let fuelTrips = trips.filter { $0.fuelConsumptionL != nil }
+        let totalFuel = fuelTrips.reduce(0) { $0 + ($1.fuelConsumptionL ?? 0) }
+        let fuelKm = fuelTrips.reduce(0) { $0 + ($1.distanceKm ?? 0) }
+        let avgText = (!fuelTrips.isEmpty && fuelKm > 0)
+            ? String(format: "%.1f", totalFuel / fuelKm * 100) : "--"
+        let fuelText = fuelTrips.isEmpty ? "--" : String(format: "%.1f", totalFuel)
+        return VStack(spacing: DT.cardSpacing) {
+            HStack(spacing: DT.cardSpacing) {
+                totalCard(icon: "road.lanes",
+                          value: hasKm ? String(format: "%.0f", totalKm) : "--",
+                          unit: "km", label: "总里程")
+                totalCard(icon: "clock",
+                          value: hasDuration ? durationText(totalSec) : "--",
+                          unit: "", label: "行驶时长")
+            }
+            HStack(spacing: DT.cardSpacing) {
+                totalCard(icon: "fuelpump.fill", value: avgText,
+                          unit: "L/100km", label: "平均油耗")
+                totalCard(icon: "drop.fill", value: fuelText,
+                          unit: "L", label: "总耗油量")
+            }
+        }
+    }
+
+    private func totalCard(icon: String, value: String, unit: String, label: String) -> some View {
+        GlassCard(radius: 28) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 34, weight: .medium))
+                    .foregroundColor(DT.accent)
+                    .frame(width: 44)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(value).font(.system(size: 24, weight: .bold, design: .rounded))
+                            .foregroundColor(.white).monospacedDigit().lineLimit(1)
+                        if !unit.isEmpty {
+                            Text(unit).font(.subheadline).foregroundColor(DT.textSub)
+                        }
+                    }
+                    Text(label).font(.subheadline).foregroundColor(DT.textSub)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func durationText(_ sec: Double) -> String {
+        let totalMin = Int(sec / 60)
+        if totalMin < 60 { return "\(totalMin) 分钟" }
+        return "\(totalMin / 60) 小时 \(totalMin % 60) 分"
     }
 
     private func tripRow(_ t: LocalTrip) -> some View {
