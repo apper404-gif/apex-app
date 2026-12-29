@@ -1112,7 +1112,7 @@ final class OBDManager: NSObject, ObservableObject {
     private var pollStartedRounds = 0
     private var pollSkippedTicks = 0
     /// 优先级轮询：Timer 每 0.05 秒检查一次到期任务，但快字段（挡位/转速/车速）
-    /// 目标周期 0.2 秒；每轮最多再带 1 个次要请求。队列未空时整拍跳过不堆积，
+    /// 目标周期 0.2 秒；每轮带快/非快公平陪跑槽。队列未空时整拍跳过不堆积，
     /// 慢 PID 不再整批排队堵住快数据。调度细则见 PollingPolicy.swift。
     private func startPolling() {
         guard let pollSession = machine.sessionID else { return }
@@ -1138,7 +1138,7 @@ final class OBDManager: NSObject, ObservableObject {
             }
             // 每 200 拍（10 秒）记一次实际发起/跳过数，诊断日志可核对真实刷新率
             if self.pollTick % 200 == 0 {
-                self.log("优先级轮询：近10秒发起 \(self.pollStartedRounds) 轮、跳过/等待 \(self.pollSkippedTicks) 拍（快字段目标0.2s、次要每轮最多1个）")
+                self.log("优先级轮询：近10秒发起 \(self.pollStartedRounds) 轮、跳过/等待 \(self.pollSkippedTicks) 拍（快字段目标0.2s、快/非快公平陪跑）")
                 self.pollStartedRounds = 0
                 self.pollSkippedTicks = 0
             }
@@ -1147,7 +1147,7 @@ final class OBDManager: NSObject, ObservableObject {
     }
 
     /// 当前可调度任务：已判定不支持的 PID 不再入队；探测类任务延迟到连接稳定后，
-    /// 且只占最低优先级的一个次要槽位。
+    /// 且只占非快公平槽位。
     private func availablePollingTasks(now: Date) -> Set<PollingTask> {
         var tasks: Set<PollingTask> = [.engineRPM, .vehicleSpeed]
         if gearSource != nil || now >= nextGearProbeAt { tasks.insert(.gear) }
@@ -1392,7 +1392,7 @@ final class OBDManager: NSObject, ObservableObject {
         }
     }
 
-    /// ELM 优先级轮询：队列空才选任务；挡位/转速/车速优先，每轮最多 1 个次要请求。
+    /// ELM 公平轮询：队列空才选任务；挡位首位，快/非快双槽 WFQ。
     @discardableResult
     private func pollOnce() -> Bool {
         if ad20Mode { return ad20PollOnce() }
@@ -2709,8 +2709,8 @@ extension OBDManager {
 
     // MARK: AD20 轮询 / 故障码
 
-    /// AD20 优先级轮询：与 ELM 共用同一调度策略，挡位/转速/车速优先，
-    /// 每轮最多 1 个次要请求，慢 PID 不再整批排队。
+    /// AD20 公平轮询：与 ELM 共用同一调度策略，挡位首位，
+    /// 快/非快双槽 WFQ，慢 PID 不再整批排队也不会被饿死。
     @discardableResult
     func ad20PollOnce() -> Bool {
         guard initDone, elmReady, ad20Current == nil, ad20Queue.isEmpty, ad20ProtocolIndex >= 0 else { return false }

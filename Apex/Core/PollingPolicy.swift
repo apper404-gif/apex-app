@@ -4,8 +4,9 @@ import Foundation
 ///
 /// AD20/ELM 都是“一问一答”的串行队列：把十来个慢 PID 塞进同一轮，
 /// 会让转速/车速/挡位整拍跳过，慢字段还会先超过统一 stale 阈值变 `--`。
-/// 本策略把请求拆成三级：快字段每轮优先，次要字段每轮最多 1 个，
-/// 且在下一快字段到期前的保护窗内不启动次要请求，避免挡位被慢请求拖过 1 秒。
+/// 本策略保留挡位首位，并用快/非快双服务槽 + WFQ 保证慢字段
+/// 获得与目标频率成正比的长期份额，避免快字段永久饿死慢字段。
+/// 细则见 PollingScheduler。
 enum PollingTask: String, CaseIterable {
     case gear
     case engineRPM
@@ -130,18 +131,59 @@ enum PollingTask: String, CaseIterable {
     }
 }
 
+/// 公平调度器（R3.1）：保留挡位及时性，同时给慢参数可量化的服务保证。
+///
+/// 算法：两级服务槽 + 槽内加权公平队列（WFQ）。
+/// - 挡位到期时恒排在批次首位；正常成本下每轮另有 1 个快槽
+///   （转速/车速）与 1 个非快槽（中/低/探测），非快任务不再与
+///   转速/车速争抢同一陪跑槽，因此不可能被快任务永久饿死。
+/// - 预测批次成本超过 0.45 秒（例如连续超时）时降为挡位 + 1 个
+///   陪跑槽，快/非快轮流获得该槽，避免超时把挡位拖得更久；
+///   非快槽至少每两轮出现一次，仍有下界保证。
+/// - 槽内按虚拟完成时间选择：每次选中后
+///   `virtualFinish += estimatedCost * interval`。权重为 1/interval，
+///   长期服务份额与目标频率成正比；未被选中的任务虚拟时间不前进，
+///   必然在有限轮次内成为最小者。estimatedCost 来自实际完成耗时
+///   的 EMA（显式 recordCompletion，或由相邻两次 select 的批次
+///   实际耗时推断），超时任务成本更高、虚拟时间前进更多，
+///   不能靠慢响应无限占用份额。
+/// - 显式记录连续超时 3 次的非快任务进入指数退避冷却（上限 30 秒），
+///   成功后清零；已判定不支持的任务仍由调用层从 available 移除。
+///   快任务不冷却，保留挡位/转速/车速及时性。
+///
+/// 量化保证（available 且到期时）：非快槽在正常轮次每轮 1 个、
+/// 高成本轮次至少每 2 轮 1 个；WFQ 保证每个非快任务的长期
+/// 服务份额与其权重成正比且大于零，不存在永久饥饿。
 struct PollingScheduler {
-    /// 挡位到期前 0.18 秒内不启动其他请求。
-    /// 每轮最多挡位 + 1 个其他请求；其他请求最长 0.5 秒、挡位最长 0.35 秒，
-    /// 两者都超时时挡位采样间隔上限约 0.85 秒，正常响应时目标 0.15-0.3 秒。
-    static let fastProtectionWindow: TimeInterval = 0.18
-    static let maxSecondaryPerRound = 1
-    static let maxOtherPerGearRound = 1
+    /// 预测批次成本上限；超过则减少陪跑槽，保护挡位延迟。
+    static let maxPredictedRoundCost: TimeInterval = 0.45
+    /// 正常轮次陪跑槽数：1 快 + 1 非快。
+    static let companionSlotsPerRound = 2
+    static let defaultEstimatedCost: TimeInterval = 0.2
 
     private(set) var lastStartedAt: [PollingTask: Date] = [:]
+    private var firstSeenAt: [PollingTask: Date] = [:]
+    private var virtualFinish: [PollingTask: Double] = [:]
+    private var estimatedCost: [PollingTask: TimeInterval] = [:]
+    private var timeoutStreak: [PollingTask: Int] = [:]
+    private var nextEligibleAt: [PollingTask: Date] = [:]
+    private var lastSelectAt: Date?
+    private var lastBatch: [PollingTask] = []
+    private var explicitlyRecorded: Set<PollingTask> = []
+    /// 高成本单陪跑轮次时，下一轮是否优先把槽给非快任务。
+    private var singleSlotNonFastNext = false
 
     mutating func reset() {
         lastStartedAt = [:]
+        firstSeenAt = [:]
+        virtualFinish = [:]
+        estimatedCost = [:]
+        timeoutStreak = [:]
+        nextEligibleAt = [:]
+        lastSelectAt = nil
+        lastBatch = []
+        explicitlyRecorded = []
+        singleSlotNonFastNext = false
     }
 
     func dueDate(for task: PollingTask) -> Date? {
@@ -149,53 +191,139 @@ struct PollingScheduler {
     }
 
     func isDue(_ task: PollingTask, now: Date) -> Bool {
+        if let eligible = nextEligibleAt[task], now < eligible { return false }
         guard let due = dueDate(for: task) else { return true }
         return now >= due
     }
 
-    /// 选择本轮要启动的任务并记录启动时刻。
-    /// 挡位绝对优先：挡位到期时只带最多 1 个其他请求，避免转速、车速、
-    /// 次要参数三者串行排在下一次挡位前面。次要参数逾期达到 2 个周期时
-    /// 可抢占转速/车速的陪跑槽位，避免慢字段饿死。
-    mutating func select(now: Date, available: Set<PollingTask>) -> [PollingTask] {
-        let due = available.filter { isDue($0, now: now) }
-        let gearDue = available.contains(.gear) && isDue(.gear, now: now)
-        let others = due.filter { $0 != .gear }.sorted { lhs, rhs in
-            let lRatio = overdueRatio(lhs, now: now)
-            let rRatio = overdueRatio(rhs, now: now)
-            let lStarved = lhs.tier != .fast && lRatio >= 2
-            let rStarved = rhs.tier != .fast && rRatio >= 2
-            if lStarved != rStarved { return lStarved }
-            if lhs.tier == .fast, rhs.tier != .fast, !rStarved { return true }
-            if lhs.tier != .fast, rhs.tier == .fast, !lStarved { return false }
-            if abs(lRatio - rRatio) > 0.000_001 { return lRatio > rRatio }
-            return lhs.priority < rhs.priority
-        }
+    func estimatedCost(for task: PollingTask) -> TimeInterval {
+        estimatedCost[task] ?? Self.defaultEstimatedCost
+    }
 
-        var selected: [PollingTask]
-        if gearDue {
-            selected = [.gear] + Array(others.prefix(Self.maxOtherPerGearRound))
-        } else {
-            if let gearDueDate = dueDate(for: .gear),
-               available.contains(.gear),
-               gearDueDate.timeIntervalSince(now) <= Self.fastProtectionWindow {
-                return []
+    /// 记录一次实际完成耗时（成功或超时）。生产路径未逐任务回调时，
+    /// select 会用上一批次的实际总耗时推断每任务成本；两者都只更新
+    /// 成本 EMA，不伪造数据、不改变字段有效性判定。
+    mutating func recordCompletion(_ task: PollingTask,
+                                   duration: TimeInterval,
+                                   success: Bool,
+                                   at date: Date) {
+        updateCost(task, sample: duration)
+        explicitlyRecorded.insert(task)
+        if success {
+            timeoutStreak[task] = 0
+            nextEligibleAt[task] = nil
+        } else if task.tier != .fast {
+            let streak = (timeoutStreak[task] ?? 0) + 1
+            timeoutStreak[task] = streak
+            if streak >= 3 {
+                let backoff = min(30, task.interval * pow(2, Double(streak - 3)))
+                nextEligibleAt[task] = date.addingTimeInterval(backoff)
             }
-            selected = Array(others.prefix(Self.maxOtherPerGearRound))
+        }
+    }
+
+    /// 选择本轮批次（串行队列按返回顺序执行）并记录启动时刻。
+    mutating func select(now: Date, available: Set<PollingTask>) -> [PollingTask] {
+        inferPreviousBatchCost(now: now)
+        for task in available where firstSeenAt[task] == nil {
+            firstSeenAt[task] = now
+        }
+        let due = available.filter { isDue($0, now: now) }
+        guard !due.isEmpty else { return [] }
+
+        let gearDue = due.contains(.gear)
+        let fastPool = due.filter { $0.tier == .fast && $0 != .gear }
+        let nonFastPool = due.filter { $0.tier != .fast }
+
+        var slots = Self.companionSlotsPerRound
+        let predicted = (gearDue ? estimatedCost(for: .gear) : 0)
+            + (pick(fastPool, now: now).map { estimatedCost(for: $0) } ?? 0)
+            + (pick(nonFastPool, now: now).map { estimatedCost(for: $0) } ?? 0)
+        if predicted > Self.maxPredictedRoundCost {
+            slots = 1
+        } else if !gearDue, available.contains(.gear),
+                  let gearDueDate = dueDate(for: .gear),
+                  gearDueDate.timeIntervalSince(now) < 0.05 {
+            // 挡位马上到期时只带 1 个陪跑，限制其额外延迟；
+            // 不再整拍空转等待，避免旧保护窗造成的吞吐浪费。
+            slots = 1
         }
 
+        let poolOrder: [[PollingTask]]
+        if slots == 2 {
+            poolOrder = [fastPool, nonFastPool]
+        } else {
+            poolOrder = singleSlotNonFastNext ? [nonFastPool, fastPool]
+                                              : [fastPool, nonFastPool]
+        }
+
+        var companions: [PollingTask] = []
+        for pool in poolOrder {
+            let candidates = pool.filter { !companions.contains($0) }
+            let fallback = due.filter { $0 != .gear && !companions.contains($0) }
+            if let chosen = pick(candidates.isEmpty ? fallback : candidates, now: now) {
+                companions.append(chosen)
+            }
+        }
+        if slots == 1, let only = companions.first {
+            singleSlotNonFastNext = only.tier == .fast
+        }
+
+        let selected = (gearDue ? [PollingTask.gear] : []) + companions
         for task in selected {
             lastStartedAt[task] = now
+            virtualFinish[task, default: 0] += estimatedCost(for: task) * task.interval
         }
+        lastSelectAt = now
+        lastBatch = selected
+        explicitlyRecorded = []
         return selected
     }
 
-    private func overdueRatio(_ task: PollingTask, now: Date) -> Double {
-        guard let due = dueDate(for: task) else {
-            // 从未启动的任务按已逾期一个周期计，再用优先级打破平局。
-            return 1
+    /// WFQ 选择：虚拟完成时间最小者优先；平局时逾期比例大者优先，
+    /// 再按静态优先级。未启动任务的逾期比例随等待时间增长，
+    /// 不再恒为 1。
+    private func pick(_ pool: [PollingTask], now: Date) -> PollingTask? {
+        pool.min { lhs, rhs in
+            let lFinish = virtualFinish[lhs] ?? 0
+            let rFinish = virtualFinish[rhs] ?? 0
+            if abs(lFinish - rFinish) > 0.000_000_1 { return lFinish < rFinish }
+            let lRatio = overdueRatio(lhs, now: now)
+            let rRatio = overdueRatio(rhs, now: now)
+            if abs(lRatio - rRatio) > 0.000_001 { return lRatio > rRatio }
+            return lhs.priority < rhs.priority
         }
-        return max(0, now.timeIntervalSince(due)) / task.interval
+    }
+
+    private func overdueRatio(_ task: PollingTask, now: Date) -> Double {
+        if let due = dueDate(for: task) {
+            return max(0, now.timeIntervalSince(due)) / task.interval
+        }
+        guard let firstSeen = firstSeenAt[task] else { return 1 }
+        return 1 + max(0, now.timeIntervalSince(firstSeen)) / task.interval
+    }
+
+    private mutating func updateCost(_ task: PollingTask, sample: TimeInterval) {
+        let clamped = min(max(sample, 0.01), task.timeout)
+        if let old = estimatedCost[task] {
+            estimatedCost[task] = old * 0.7 + clamped * 0.3
+        } else {
+            estimatedCost[task] = clamped
+        }
+    }
+
+    /// 上一批次在队列排空后才再次 select，因此相邻 select 间隔
+    /// 近似上一批次实际执行耗时（含至多一拍 Timer 量化）。
+    /// 已显式记录的任务不重复推断。
+    private mutating func inferPreviousBatchCost(now: Date) {
+        guard let lastSelectAt, !lastBatch.isEmpty else { return }
+        let elapsed = now.timeIntervalSince(lastSelectAt)
+        guard elapsed > 0 else { return }
+        let perTask = elapsed / Double(lastBatch.count)
+        for task in lastBatch where !explicitlyRecorded.contains(task) {
+            updateCost(task, sample: perTask)
+        }
+        self.lastBatch = []
     }
 }
 

@@ -4,29 +4,31 @@ import XCTest
 final class DataRefreshPolicyTests: XCTestCase {
     private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
 
-    func testGearFirstAndOnlyOneOtherRequestPerRound() {
+    func testGearFirstWithFastAndNonFastFairSlots() {
         var scheduler = PollingScheduler()
         let selected = scheduler.select(now: t0, available: Set(PollingTask.allCases))
-        XCTAssertEqual(selected, [.gear, .engineRPM])
-        XCTAssertEqual(selected.filter { $0.tier != .fast }.count, 0)
+        // 挡位首位 + 1 快槽 + 1 非快槽：慢参数不再与转速争抢同一陪跑槽。
+        XCTAssertEqual(selected, [.gear, .engineRPM, .throttle])
+        XCTAssertEqual(selected.filter { $0.tier != .fast }.count, 1)
     }
 
-    func testOtherRequestDoesNotStartInsideGearProtectionWindow() {
+    func testNoIdleProtectionWindowAndGearReturnsFirstWhenDue() {
         var scheduler = PollingScheduler()
         _ = scheduler.select(now: t0, available: Set(PollingTask.allCases))
-        // 挡位在 t0+0.15 到期，保护窗 0.18 秒；到期前不启动其他请求。
-        XCTAssertTrue(scheduler.select(now: t0.addingTimeInterval(0.1),
-                                       available: Set(PollingTask.allCases)).isEmpty)
+        // 旧 0.18 秒保护窗会整拍空转；新策略在挡位未到期时继续公平服务，
+        // 挡位到期后仍恒排批次首位。
+        XCTAssertFalse(scheduler.select(now: t0.addingTimeInterval(0.1),
+                                        available: Set(PollingTask.allCases)).isEmpty)
         let next = scheduler.select(now: t0.addingTimeInterval(0.15),
                                     available: Set(PollingTask.allCases))
         XCTAssertEqual(next.first, .gear)
-        XCTAssertEqual(next.count, 2)
+        XCTAssertEqual(next.count, 3)
     }
 
     func testGearIntervalAndTimeoutFitCompressedTarget() {
         XCTAssertEqual(PollingTask.gear.interval, 0.15, accuracy: 0.000_001)
         XCTAssertLessThanOrEqual(PollingTask.gear.timeout, 0.35)
-        // 每轮最多挡位 + 1 个其他请求；两者都超时时采样间隔约 0.85 秒。
+        // 高成本时降为挡位 + 1 陪跑；两者都超时时单轮上限约 0.85 秒。
         XCTAssertLessThanOrEqual(PollingTask.coolantTemperature.timeout
                                  + PollingTask.gear.timeout, 0.85)
     }
