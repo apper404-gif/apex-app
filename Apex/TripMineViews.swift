@@ -663,6 +663,7 @@ struct MineView: View {
     @State private var showTrailLogin = false
     @State private var showOBD = false
     @State private var showParking = false
+    @State private var showDiagLog = false
     @ObservedObject private var parking = ParkingStore.shared
     @AppStorage("apex.vehicleName") private var vehicleName = "凯迪拉克 CT5"
     @AppStorage("apex.vehiclePlate") private var vehiclePlate = ""
@@ -690,6 +691,9 @@ struct MineView: View {
                 menuRow("停车记录", parkingSubtitle) {
                     showParking = true
                 }
+                menuRow("诊断日志", "OBD 原始日志 · 操作日志 · 导出取证") {
+                    showDiagLog = true
+                }
                 GlassCard(radius: 24) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("数据与隐私").foregroundColor(.white).bold()
@@ -712,6 +716,7 @@ struct MineView: View {
         .sheet(isPresented: $showTrailLogin) { TrailLoginView() }
         .sheet(isPresented: $showOBD) { NavigationStack { OBDConnectView() } }
         .sheet(isPresented: $showParking) { NavigationStack { ParkingListView() } }
+        .sheet(isPresented: $showDiagLog) { DiagLogView() }
     }
     private var parkingSubtitle: String {
         if let last = parking.records.first {
