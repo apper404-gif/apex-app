@@ -265,7 +265,7 @@ struct DataView: View {
     private var catalog: [Item] { [
         Item(id: "rpm", label: "转速", icon: "speedometer", unit: "rpm", value: fmt(obd.rpm), fraction: obd.rpm.map { Double($0) / 8000 }),
         Item(id: "speed", label: "车速", icon: "gauge.with.needle", unit: "km/h", value: fmt(obd.speedKmh), fraction: obd.speedKmh.map { Double($0) / 240 }),
-        Item(id: "gear", label: "挡位", icon: "gearshift", unit: "", value: obd.gearDisplayText, fraction: nil),
+        Item(id: "gear", label: "挡位", icon: "gearshift.layout.sixspeed", unit: "", value: obd.gearDisplayText, fraction: nil),
         Item(id: "coolant", label: "冷却液", icon: "thermometer.medium", unit: "°C", value: fmt(obd.coolantC), fraction: obd.coolantC.map { Double($0) / 130 }),
         Item(id: "oil", label: "机油温度", icon: "oilcan", unit: "°C", value: fmt(obd.oilTempC), fraction: obd.oilTempC.map { Double($0) / 150 }),
         Item(id: "trans", label: "变速箱", icon: "gearshape.2", unit: "°C", value: fmt(obd.transTempC), fraction: obd.transTempC.map { Double($0) / 130 }),
