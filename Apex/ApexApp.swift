@@ -26,7 +26,24 @@ struct ContentView: View {
         #endif
         return 0
     }()
+    @State private var showSplash = true
     var body: some View {
+        ZStack {
+            tabView
+            if showSplash {
+                SplashView()
+                    .transition(.opacity)
+                    .zIndex(1)
+                    .onAppear {
+                        // 开屏约 1 秒淡出；首页在底下正常加载，不阻塞数据
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                            withAnimation(.easeOut(duration: 0.3)) { showSplash = false }
+                        }
+                    }
+            }
+        }
+    }
+    private var tabView: some View {
         // 原生 TabView：iOS 26+ 系统自动 Liquid Glass 悬浮胶囊栏（按压放大/滑动切换为系统行为），不自绘底栏
         TabView(selection: $tab) {
             HomeView(tab: $tab)
