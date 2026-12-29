@@ -32,13 +32,3 @@ enum CoordTransform {
         return r
     }
 }
-
-// MARK: - 09 我的
-struct MineView: View {
-    @EnvironmentObject var store: VehicleStore
-    @State private var showTrailLogin = false
-    var body: some View {
-        NavigationStack {
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: DT.cardSpacing) {
-                    Text("我的").font(.title2).bold().foregroundColor(.white)
