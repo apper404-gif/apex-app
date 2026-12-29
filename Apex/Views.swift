@@ -55,7 +55,7 @@ private struct TripTrackThumbnail: View {
                     let sx = (size.width - pad * 2) / CGFloat(max(maxX - minX, 1e-9))
                     let sy = (size.height - pad * 2) / CGFloat(max(maxY - minY, 1e-9))
                     let s = min(sx, sy)
-                    let ox = (size.width - CGFloat(maxX - minX) * s) / 2
+                    let ox = size.width - pad - CGFloat(maxX - minX) * s
                     let oy = (size.height - CGFloat(maxY - minY) * s) / 2
                     func pt(_ i: Int) -> CGPoint {
                         CGPoint(x: ox + CGFloat(xs[i] - minX) * s,
@@ -77,7 +77,7 @@ private struct TripTrackThumbnail: View {
                     .font(.caption2).foregroundColor(DT.textAux)
             }
         }
-        .frame(width: 104, height: 68)
+        .frame(width: 88, height: 68)
         .task(id: trip.id) { await load() }
     }
     @MainActor
@@ -215,7 +215,7 @@ struct HomeView: View {
 
     private var latestTripCard: some View {
         GlassCard(radius: 24) {
-            HStack(spacing: 14) {
+            HStack(spacing: 10) {
                 Image(systemName: "mappin.circle.fill")
                     .font(.system(size: 32)).foregroundColor(DT.accent)
                 VStack(alignment: .leading, spacing: 3) {
@@ -233,7 +233,7 @@ struct HomeView: View {
                     }
                     Text(latestTripText).font(.caption).foregroundColor(DT.textAux)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 if let t = latestTrip {
                     TripTrackThumbnail(trip: t)
                 }
