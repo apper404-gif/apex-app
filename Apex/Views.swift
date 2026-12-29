@@ -222,7 +222,18 @@ struct HomeView: View {
                     .font(.system(size: 32)).foregroundColor(DT.accent)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("我的行程").font(.headline).foregroundColor(.white)
-                    Text(latestTripText).font(.subheadline).foregroundColor(DT.textSub)
+                    if let t = latestTrip {
+                        Text(t.startLocation ?? t.startAddress ?? "--")
+                            .font(.subheadline).foregroundColor(.white)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down").font(.caption2)
+                            Text(t.endLocation ?? t.endAddress ?? "--")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline).foregroundColor(DT.textSub)
+                    }
+                    Text(latestTripText).font(.caption).foregroundColor(DT.textAux)
                 }
                 Spacer()
                 if let t = latestTrip {
