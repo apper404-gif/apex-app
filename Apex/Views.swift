@@ -108,6 +108,7 @@ struct HomeView: View {
     @Binding var tab: Int
     @ObservedObject private var obd = TelemetryStore.shared
     @State private var showMine = false
+    @State private var showPerformance = false
     @State private var latestTrip: LocalTrip?
     @AppStorage("apex.vehicleName") private var vehicleName = "凯迪拉克 CT5"
     @AppStorage("apex.vehiclePlate") private var vehiclePlate = ""
@@ -191,7 +192,7 @@ struct HomeView: View {
                     HStack(spacing: DT.cardSpacing) {
                         shortcut("驾驶舱", "竞速仪表", 1)
                         shortcut("故障诊断", obd.dtcChecked ? "\(obd.storedDTCs.count) 个当前码" : "未扫描", 3)
-                        shortcut("实时数据", "标准 PID", 2)
+                        performanceShortcut
                         shortcut("行程记录", latestTrip == nil ? "暂无" : "最近一次", 4)
                     }
 
@@ -209,6 +210,9 @@ struct HomeView: View {
             .onAppear { latestTrip = TripMerger.merge(TripDatabase.shared.allTrips(limit: 50)).first }
             .sheet(isPresented: $showMine) {
                 NavigationStack { MineView() }
+            }
+            .sheet(isPresented: $showPerformance) {
+                PerformanceView()
             }
         }
     }
@@ -245,6 +249,18 @@ struct HomeView: View {
         guard let t = latestTrip else { return "暂无行程" }
         let km = t.distanceKm.map { String(format: "%.1f km", $0) } ?? "-- km"
         return "\(km) · \(zhDate(t.startTime))"
+    }
+    private var performanceShortcut: some View {
+        Button { showPerformance = true } label: {
+            GlassCard(radius: 22) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("0-100测速").font(.subheadline).bold().foregroundColor(.white)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    Text("加速计时").font(.caption2).foregroundColor(DT.textSub)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+        }.buttonStyle(PressScaleStyle())
     }
     private func shortcut(_ title: String, _ sub: String, _ target: Int) -> some View {
         Button { tab = target } label: {
