@@ -139,10 +139,11 @@ final class TrailHistoryClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(
             withJSONObject: ["permToken": cred.permToken, "username": cred.username])
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let httpCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard let obj = try? JSONSerialization.jsonObject(with: data),
               let d = obj as? [String: Any] else {
-            throw TrailError.message("历史行程登录返回非 JSON，请稍后再试")
+            throw TrailError.message("历史行程登录返回非 JSON（HTTP \(httpCode)），请稍后再试")
         }
         guard (d["bizCode"] as? String) == "E0000" else {
             throw TrailError.message("历史行程登录失效：\(d["bizMsg"] as? String ?? d["bizCode"] as? String ?? "未知错误")。长期令牌可能已作废（小程序重新登录会让旧令牌失效），请重新获取后填入。")

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 05 行程（本地 GPS + 安吉星 trail 历史行程刷新预留）
 // 凭据只存手机 Keychain，行程只存手机本地 SQLite；工程与仓库内无任何凭据/行程数据。
@@ -170,6 +171,8 @@ struct TrailLoginView: View {
     @State private var message = ""
     @State private var messageIsError = true
     @State private var hasSavedToken = false
+    @State private var savedTokenLength = 0
+    @State private var showToken = false
 
     private var trimmedUsername: String { username.trimmingCharacters(in: .whitespaces) }
     private var trimmedToken: String { permToken.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -192,8 +195,7 @@ struct TrailLoginView: View {
                     GlassCard {
                         VStack(spacing: 14) {
                             field("账号", text: $username, secure: false)
-                            field(hasSavedToken ? "长期令牌（已保存不回显，留空用已保存）" : "长期令牌",
-                                  text: $permToken, secure: true)
+                            tokenField
                             field("车架号 VIN（17位）", text: $vin, secure: false)
                             if !missingHints.isEmpty {
                                 Label(missingHints.joined(separator: "；"), systemImage: "exclamationmark.circle.fill")
@@ -215,16 +217,16 @@ struct TrailLoginView: View {
                                 .frame(maxWidth: .infinity).padding(.vertical, 13)
                                 .background(canSave ? DT.accent : DT.textAux, in: Capsule())
                             }
-                            .disabled(!canSave)
+                            .disabled(busy)
                             if !canSave && !busy {
-                                Text("补齐上面标出的问题后才能保存")
+                                Text("点保存会指出缺哪项；补齐后按钮变荧光色")
                                     .font(.caption2).foregroundColor(DT.textAux)
                             }
                             if TrailCredentials.load() != nil {
                                 Button("清除凭据") {
                                     TrailCredentials.clear()
                                     TrailHistoryClient.shared.reset()
-                                    hasSavedToken = false
+                                    hasSavedToken = false; savedTokenLength = 0; permToken = ""
                                     messageIsError = false
                                     message = "凭据已清除"
                                 }
@@ -245,10 +247,61 @@ struct TrailLoginView: View {
             .onAppear {
                 if let c = TrailCredentials.load() {
                     username = c.username; vin = c.vin
-                    hasSavedToken = !c.permToken.isEmpty
+                    hasSavedToken = !c.permToken.isEmpty; savedTokenLength = c.permToken.count
                     // 令牌不回显，避免截图泄露；留空保存时用已保存令牌
                 }
             }
+        }
+    }
+    /// 令牌框：可粘贴、可显隐、显示已填长度，避免“填了像没填”
+    private var tokenField: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("长期令牌").font(.caption).foregroundColor(DT.textSub)
+                Spacer()
+                if !trimmedToken.isEmpty {
+                    Text("已填 \(trimmedToken.count) 位").font(.caption2).foregroundColor(DT.accent)
+                } else if hasSavedToken {
+                    Text("已保存（\(savedTokenLength) 位），留空用已保存").font(.caption2).foregroundColor(DT.accent)
+                } else {
+                    Text("未填").font(.caption2).foregroundColor(DT.warn)
+                }
+            }
+            HStack(spacing: 10) {
+                Group {
+                    if showToken { TextField("粘贴长期令牌", text: $permToken) }
+                    else { SecureField("粘贴长期令牌", text: $permToken) }
+                }
+                .foregroundColor(.white)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                Button {
+                    if let pasted = UIPasteboard.general.string {
+                        permToken = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                        messageIsError = false
+                        message = permToken.isEmpty ? "剪贴板是空的" : "已粘贴令牌（\(permToken.count) 位）"
+                    } else {
+                        messageIsError = true
+                        message = "剪贴板没有文字，先复制令牌再点粘贴"
+                    }
+                } label: {
+                    Label("粘贴", systemImage: "doc.on.clipboard").font(.caption).bold()
+                }
+                .foregroundColor(DT.accent)
+                Button { showToken.toggle() } label: {
+                    Image(systemName: showToken ? "eye.slash" : "eye")
+                }
+                .foregroundColor(DT.textSub)
+                if !permToken.isEmpty {
+                    Button { permToken = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .foregroundColor(DT.textAux)
+                }
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
     private func field(_ title: String, text: Binding<String>, secure: Bool) -> some View {
@@ -276,12 +329,13 @@ struct TrailLoginView: View {
         let token = trimmedToken.isEmpty ? (TrailCredentials.load()?.permToken ?? "") : trimmedToken
         let cred = TrailCredentials(username: trimmedUsername, permToken: token, vin: trimmedVin)
         busy = true
-        message = ""
+        messageIsError = false
+        message = "正在向安吉星验证令牌…（最长约 30 秒）"
         defer { busy = false }
         do {
             try await TrailHistoryClient.shared.validate(cred: cred)
             cred.save()
-            hasSavedToken = true
+            hasSavedToken = true; savedTokenLength = cred.permToken.count
             messageIsError = false
             message = "验证成功，凭据已保存到本机 Keychain"
             onDone()
@@ -289,7 +343,7 @@ struct TrailLoginView: View {
             dismiss()
         } catch {
             messageIsError = true
-            message = "验证失败：\((error as? LocalizedError)?.errorDescription ?? "网络异常")，凭据未保存"
+            message = "验证失败：\(error.localizedDescription)，凭据未保存"
         }
     }
 }
