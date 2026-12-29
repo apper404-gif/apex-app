@@ -43,3 +43,29 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
+  ApexTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: ApexTests
+      - path: Apex/Core/BLESessionState.swift
+    dependencies:
+      - target: Apex
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.afu.apex.tests
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+schemes:
+  Apex:
+    build:
+      targets:
+        Apex: all
+        ApexTests: [test]
+    test:
+      targets:
+        - ApexTests
