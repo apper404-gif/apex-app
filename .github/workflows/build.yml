@@ -1,0 +1,31 @@
+name: Build APEX IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build unsigned app
+        run: |
+          xcodebuild -project Apex.xcodeproj -scheme Apex \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          echo "App: $APP"; test -n "$APP"
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qr APEX-v1.0.ipa Payload
+          ls -lh APEX-v1.0.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: APEX-v1.0
+          path: APEX-v1.0.ipa
