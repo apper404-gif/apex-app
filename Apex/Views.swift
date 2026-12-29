@@ -37,6 +37,74 @@ private struct ParamCell: View {
     }
 }
 
+// 最近一次行程轨迹缩略图：真实轨迹点折线，本地无点时凭据拉 trail 并缓存
+private struct TripTrackThumbnail: View {
+    let trip: LocalTrip
+    @State private var coords: [(lat: Double, lon: Double)] = []
+    @State private var loaded = false
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05))
+            if coords.count >= 2 {
+                Canvas { ctx, size in
+                    let lats = coords.map(\.lat), lons = coords.map(\.lon)
+                    let cosLat = cos((lats.reduce(0, +) / Double(lats.count)) * .pi / 180)
+                    let xs = lons.map { $0 * cosLat }
+                    let minX = xs.min() ?? 0, maxX = xs.max() ?? 1
+                    let minY = lats.min() ?? 0, maxY = lats.max() ?? 1
+                    let pad: CGFloat = 8
+                    let sx = (size.width - pad * 2) / CGFloat(max(maxX - minX, 1e-9))
+                    let sy = (size.height - pad * 2) / CGFloat(max(maxY - minY, 1e-9))
+                    let s = min(sx, sy)
+                    let ox = (size.width - CGFloat(maxX - minX) * s) / 2
+                    let oy = (size.height - CGFloat(maxY - minY) * s) / 2
+                    func pt(_ i: Int) -> CGPoint {
+                        CGPoint(x: ox + CGFloat(xs[i] - minX) * s,
+                                y: size.height - oy - CGFloat(lats[i] - minY) * s)
+                    }
+                    var path = Path()
+                    path.move(to: pt(0))
+                    for i in 1..<coords.count { path.addLine(to: pt(i)) }
+                    ctx.stroke(path, with: .color(DT.accent),
+                               style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                    ctx.fill(Path(ellipseIn: CGRect(x: pt(0).x - 3, y: pt(0).y - 3, width: 6, height: 6)),
+                             with: .color(.green))
+                    let last = pt(coords.count - 1)
+                    ctx.fill(Path(ellipseIn: CGRect(x: last.x - 3, y: last.y - 3, width: 6, height: 6)),
+                             with: .color(.white))
+                }
+            } else {
+                Text(loaded ? "暂无轨迹" : "加载中")
+                    .font(.caption2).foregroundColor(DT.textAux)
+            }
+        }
+        .frame(width: 104, height: 68)
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 1))
+        .task(id: trip.id) { await load() }
+    }
+    @MainActor
+    private func load() async {
+        let local = TripDatabase.shared.points(tripID: trip.id)
+        if local.count >= 2 {
+            coords = local.map { ($0.latitude, $0.longitude) }
+        } else if trip.source == "legacy_trail",
+                  let legacyID = trip.legacyID, !legacyID.hasPrefix("hash-"),
+                  let cred = TrailCredentials.load() {
+            if let pts = try? await TrailHistoryClient.shared.tripTrack(cred: cred, tripID: legacyID) {
+                coords = pts.map { ($0.lat, $0.lon) }
+                if coords.count >= 2 {
+                    TripDatabase.shared.insertPoints(pts.enumerated().map { i, p in
+                        LocalTripPoint(tripID: trip.id, latitude: p.lat, longitude: p.lon,
+                                       altitude: nil, speedKmh: p.speed,
+                                       timestamp: trip.startTime.addingTimeInterval(Double(i)))
+                    })
+                }
+            }
+        }
+        loaded = true
+    }
+}
+
 // MARK: - 01 首页
 struct HomeView: View {
     @Binding var tab: Int
@@ -129,20 +197,12 @@ struct HomeView: View {
                         shortcut("行程记录", latestTrip == nil ? "暂无" : "最近一次", 4)
                     }
 
-                    Button { tab = 4 } label: {
-                        GlassCard(radius: 24) {
-                            HStack(spacing: 14) {
-                                Image(systemName: "mappin.circle.fill")
-                                    .font(.system(size: 32)).foregroundColor(DT.accent)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("我的行程").font(.headline).foregroundColor(.white)
-                                    Text(latestTripText).font(.subheadline).foregroundColor(DT.textSub)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").foregroundColor(DT.textAux)
-                            }
-                        }
-                    }.buttonStyle(.plain)
+                    if let t = latestTrip {
+                        NavigationLink { TripDetailView(trip: t) } label: { latestTripCard }
+                            .buttonStyle(.plain)
+                    } else {
+                        Button { tab = 4 } label: { latestTripCard }.buttonStyle(.plain)
+                    }
                 }
                 .padding(DT.pagePadding)
             }
@@ -155,6 +215,23 @@ struct HomeView: View {
         }
     }
 
+    private var latestTripCard: some View {
+        GlassCard(radius: 24) {
+            HStack(spacing: 14) {
+                Image(systemName: "mappin.circle.fill")
+                    .font(.system(size: 32)).foregroundColor(DT.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("我的行程").font(.headline).foregroundColor(.white)
+                    Text(latestTripText).font(.subheadline).foregroundColor(DT.textSub)
+                }
+                Spacer()
+                if let t = latestTrip {
+                    TripTrackThumbnail(trip: t)
+                }
+                Image(systemName: "chevron.right").foregroundColor(DT.textAux)
+            }
+        }
+    }
     private var latestTripText: String {
         guard let t = latestTrip else { return "暂无行程" }
         let km = t.distanceKm.map { String(format: "%.1f km", $0) } ?? "-- km"
