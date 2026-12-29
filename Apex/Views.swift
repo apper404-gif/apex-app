@@ -239,7 +239,7 @@ struct CockpitView: View {
                     .font(.system(size: 84, weight: .heavy, design: .rounded))
                     .foregroundColor(.white).monospacedDigit()
                     .multilineTextAlignment(.center)
-                Text("km/h \u00b7 \(fmt(obd.rpm)) rpm")
+                Text("km/h · \(fmt(obd.rpm)) rpm")
                     .font(.subheadline).foregroundColor(DT.textSub).monospacedDigit()
                     .multilineTextAlignment(.center)
             }
