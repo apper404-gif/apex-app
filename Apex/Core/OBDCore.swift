@@ -220,7 +220,15 @@ final class OBDManager: NSObject, ObservableObject {
     /// 仅参数字段被赋非 nil 新采样时由 didSet 记录；超时/无效/解析失败不赋值，
     /// 故不刷新。TelemetryStore 以此判定 stale，连接存活不再代理刷新全部参数。
     private(set) var paramSampleAt: [String: Date] = [:]
-    private func noteSample(_ key: String) { paramSampleAt[key] = Date() }
+    private func noteSample(_ key: String) {
+        paramSampleAt[key] = Date()
+        machine.markFieldValid(key)
+    }
+    /// 字段无效响应/超时：立即 stale（清采样时刻），不清其他字段、不填 0
+    private func noteFieldInvalid(_ key: String) {
+        paramSampleAt.removeValue(forKey: key)
+        machine.markFieldInvalid(key); syncMachine()
+    }
     @Published var fuelPercent: Double? { didSet { if fuelPercent != nil { noteSample("fuel_percent") } } }
     @Published var rpm: Int? { didSet { if rpm != nil { noteSample("engine_rpm") }; notifyEngineSample(); noteSessionSample() } }
     /// OBD 原始车速（PID 0D，km/h）。与车辆仪表不一致（实测仪表 80 / OBD 原始 77），
@@ -1292,12 +1300,12 @@ final class OBDManager: NSObject, ObservableObject {
                 gotAny = true
                 self?.rpm = (b[0] * 256 + b[1]) / 4
                 self?.noteEcuData()
-            }
+            } else { self?.noteFieldInvalid("engine_rpm") }
         }
         send("010D", timeout: 0.6) { [weak self] r in
             if let b = Self.pidBytes(r, pid: "0D"), let v = b.first {
                 gotAny = true; self?.speedKmh = v; self?.noteEcuData()
-            }
+            } else { self?.noteFieldInvalid("vehicle_speed") }
         }
         guard let slowPhase else { return true }
         if slowPhase == 0 {
@@ -2593,18 +2601,21 @@ extension OBDManager {
         guard initDone, elmReady, ad20Current == nil, ad20Queue.isEmpty, ad20ProtocolIndex >= 0 else { return false }
         let proto = Self.ad20Protocols[ad20ProtocolIndex]
         var gotAny = false
-        func pid(_ p: UInt8, timeout: Double = 2.5, _ apply: @escaping ([UInt8]) -> Void) {
+        func pid(_ p: UInt8, timeout: Double = 2.5, onInvalid: (() -> Void)? = nil,
+                 _ apply: @escaping ([UInt8]) -> Void) {
             ad20EcuRequest(proto: proto, mode: 0x01, pid: p, timeout: timeout) { frame in
-                guard let frame, let b = Self.ad20PidBytes(frame, pid: p) else { return }
+                guard let frame, let b = Self.ad20PidBytes(frame, pid: p) else { onInvalid?(); return }
                 gotAny = true
                 apply(b)
             }
         }
-        pid(0x0C, timeout: 0.6) { [weak self] b in
+        pid(0x0C, timeout: 0.6, onInvalid: { [weak self] in self?.noteFieldInvalid("engine_rpm") }) { [weak self] b in
             if b.count >= 2 { self?.rpm = (Int(b[0]) * 256 + Int(b[1])) / 4; self?.noteEcuData() }
+            else { self?.noteFieldInvalid("engine_rpm") }
         }
-        pid(0x0D, timeout: 0.6) { [weak self] b in
+        pid(0x0D, timeout: 0.6, onInvalid: { [weak self] in self?.noteFieldInvalid("vehicle_speed") }) { [weak self] b in
             if let v = b.first { self?.speedKmh = Int(v); self?.noteEcuData() }
+            else { self?.noteFieldInvalid("vehicle_speed") }
         }
         guard let slowPhase else { return true }
         if slowPhase == 0 {

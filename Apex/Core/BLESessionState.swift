@@ -73,6 +73,8 @@ struct BLESessionMachine {
     private(set) var manualDisconnect: Bool = false
     /// 被新 Session 取代的旧外设：其迟到断开回调只消费一次，不清新 Session（R2.3）
     private(set) var staleDisconnectPeripheralIDs: [UUID] = []
+    /// 字段级 freshness（R2.3）：单字段失效不清除其他字段；0 值采样同样有效
+    private(set) var fieldValidAt: [String: Date] = [:]
 
     static let maxProtocolSwitches = 3
     static let maxReconnectAttempts = 10
@@ -116,8 +118,10 @@ struct BLESessionMachine {
         probeToken = nil
         protocolSwitchCount = 0
         dataState = .unavailable
+        fieldValidAt = [:]
         lastDataAt = nil
         lastValidDataAt = nil
+        fieldValidAt = [:]
         manualDisconnect = false
         state = .connecting
         return id
@@ -220,10 +224,37 @@ struct BLESessionMachine {
             dataState = .valid
             state = .dataValid
         } else {
-            if dataState != .valid { dataState = .receiving }
-            if state == .sessionReady { state = .receivingData }
+            // 无效响应及时降级，不等 8 秒超时；仍有新鲜字段时保留 dataValid
+            if hasFreshField(now: date) {
+                // 其他字段仍有效，不清
+            } else {
+                dataState = .receiving
+                if state == .sessionReady || state == .dataValid { state = .receivingData }
+            }
         }
         return true
+    }
+
+    func hasFreshField(now: Date = Date(), threshold: TimeInterval = 5) -> Bool {
+        fieldValidAt.values.contains { now.timeIntervalSince($0) <= threshold }
+    }
+
+    func isFieldFresh(_ key: String, now: Date = Date(), threshold: TimeInterval = 5) -> Bool {
+        guard let at = fieldValidAt[key] else { return false }
+        return now.timeIntervalSince(at) <= threshold
+    }
+
+    /// 字段有效采样（含 RPM=0/车速=0：静止/熄火不等于无效）。
+    mutating func markFieldValid(_ key: String, at date: Date = Date()) {
+        fieldValidAt[key] = date
+    }
+
+    /// 字段无效/超时：只降级该字段；无其他新鲜字段时整体退出 dataValid。
+    mutating func markFieldInvalid(_ key: String, at date: Date = Date()) {
+        fieldValidAt.removeValue(forKey: key)
+        guard state == .dataValid, !hasFreshField(now: date) else { return }
+        state = .receivingData
+        dataState = .stale
     }
 
     /// 数据超时：实时标识清除，回到设备就绪（历史数据由上层区分）。
@@ -244,6 +275,7 @@ struct BLESessionMachine {
         peripheralID = nil
         probeToken = nil
         dataState = .unavailable
+        fieldValidAt = [:]
         lastDataAt = nil
         lastValidDataAt = nil
         manualDisconnect = manual
@@ -257,6 +289,7 @@ struct BLESessionMachine {
         peripheralID = nil
         probeToken = nil
         dataState = .unavailable
+        fieldValidAt = [:]
         state = .failed
     }
 
@@ -268,6 +301,7 @@ struct BLESessionMachine {
         peripheralID = nil
         probeToken = nil
         dataState = .unavailable
+        fieldValidAt = [:]
         lastDataAt = nil
         lastValidDataAt = nil
         state = .disconnected
