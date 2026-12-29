@@ -31,7 +31,8 @@ struct GlassCard<Content: View>: View {
                         in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .stroke(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.04)],
-                                       startPoint: .top, endPoint: .bottom), lineWidth: 1))
+                                       startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                .allowsHitTesting(false))
     }
 }
 

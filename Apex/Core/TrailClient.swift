@@ -133,7 +133,7 @@ final class TrailHistoryClient {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 30
+        req.timeoutInterval = 15
         req.setValue("Mac_OS_wx111113_zh-CN_Mac17,4_jGQrHX0vOjmM3aDe4AvAmw==", forHTTPHeaderField: "CLIENT-INFO")
         req.setValue("11.1.3", forHTTPHeaderField: "CLIENT-VERSION")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

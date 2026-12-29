@@ -208,7 +208,11 @@ struct TrailLoginView: View {
                                     .foregroundColor(messageIsError ? DT.error : DT.accent)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            Button { Task { await save() } } label: {
+                            Button {
+                                messageIsError = false
+                                message = "已点击，正在检查填写内容…"
+                                Task { await save() }
+                            } label: {
                                 HStack(spacing: 8) {
                                     if busy { ProgressView().tint(.black) }
                                     Text(busy ? "验证中…" : "保存并验证")
@@ -216,7 +220,9 @@ struct TrailLoginView: View {
                                 .font(.headline).foregroundColor(.black)
                                 .frame(maxWidth: .infinity).padding(.vertical, 13)
                                 .background(canSave ? DT.accent : DT.textAux, in: Capsule())
+                                .contentShape(Capsule())
                             }
+                            .buttonStyle(PressScaleStyle())
                             .disabled(busy)
                             if !canSave && !busy {
                                 Text("点保存会指出缺哪项；补齐后按钮变荧光色")
@@ -332,8 +338,10 @@ struct TrailLoginView: View {
         messageIsError = false
         message = "正在向安吉星验证令牌…（最长约 30 秒）"
         defer { busy = false }
+        OpLogStore.log(.trail, "凭据验证开始")
         do {
             try await TrailHistoryClient.shared.validate(cred: cred)
+            OpLogStore.log(.trail, "凭据验证成功")
             cred.save()
             hasSavedToken = true; savedTokenLength = cred.permToken.count
             messageIsError = false
@@ -342,6 +350,7 @@ struct TrailLoginView: View {
             try? await Task.sleep(nanoseconds: 900_000_000)
             dismiss()
         } catch {
+            OpLogStore.log(.trail, "凭据验证失败", result: error.localizedDescription)
             messageIsError = true
             message = "验证失败：\(error.localizedDescription)，凭据未保存"
         }
