@@ -645,21 +645,28 @@ final class OBDManager: NSObject, ObservableObject {
 
     /// 自动连接：retrieve 已记忆设备并发起 pending connect，
     /// OBD 未通电时连接请求由系统挂起，通电广播后自动连上。
+    private func cancelReconnectWork() {
+        reconnectWork?.cancel(); reconnectWork = nil
+        machine.cancelReconnect()
+    }
+
     private func scheduleAutoReconnect() {
-        reconnectWork?.cancel()
-        guard let delay = machine.nextReconnectDelay() else {
+        reconnectWork?.cancel(); reconnectWork = nil
+        guard let scheduled = machine.scheduleReconnect() else {
             statusText = "自动重连已停止，请手动扫描连接"
             syncMachine()
             return
         }
-        autoReconnectAttempts = machine.reconnectAttempts
         syncMachine()
+        let gen = scheduled.generation
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.manualDisconnect, !self.isBLEConnected else { return }
+            guard let self, self.machine.noteReconnectFired(generation: gen) else { return }
+            self.autoReconnectAttempts = self.machine.reconnectAttempts
+            guard !self.manualDisconnect, !self.isBLEConnected else { return }
             self.tryAutoConnect()
         }
         reconnectWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + scheduled.delay, execute: work)
     }
 
     private func tryAutoConnect() {
@@ -675,7 +682,7 @@ final class OBDManager: NSObject, ObservableObject {
             return
         }
         stopScan()
-        reconnectWork?.cancel(); reconnectWork = nil
+        cancelReconnectWork()
         peripheral = p
         p.delegate = self
         _ = machine.beginConnection(peripheralID: p.identifier); syncMachine()
@@ -686,6 +693,20 @@ final class OBDManager: NSObject, ObservableObject {
             CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
             CBConnectPeripheralOptionNotifyOnNotificationKey: true
         ])
+        // pending connect 明确超时（30 分钟等通电窗口），超时清理并走退避重连
+        let pendingSession = machine.sessionID
+        connectTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingAutoConnect,
+                  self.machine.sessionID == pendingSession else { return }
+            self.log("pending connect 超时，清理并退避重连")
+            self.pendingAutoConnect = false
+            self.central.cancelPeripheralConnection(p)
+            self.machine.disconnect(manual: false, willReconnect: true); self.syncMachine()
+            self.scheduleAutoReconnect()
+        }
+        connectTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1800, execute: work)
     }
 
     /// 手动断开后恢复自动连接意图并立即尝试
@@ -1783,23 +1804,40 @@ final class OBDManager: NSObject, ObservableObject {
 extension OBDManager: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothReady = central.state == .poweredOn
-        if central.state == .poweredOn {
+        switch central.state {
+        case .poweredOn:
             tryAutoConnect()
-        } else if central.state == .unauthorized {
-            statusText = "蓝牙权限未允许，去设置 → APEX 打开蓝牙"
-        } else if central.state == .unauthorized {
-            // 权限变化：失效当前 Session，不再发送
-            cancelQueuedCommands()
-            machine.disconnect(manual: false, willReconnect: false); syncMachine()
-            connectedName = nil
-        } else if central.state == .poweredOff {
-            pendingAutoConnect = false
-            reconnectWork?.cancel(); reconnectWork = nil
-            cancelQueuedCommands()
-            machine.disconnect(manual: false, willReconnect: false); syncMachine()
-            connectedName = nil
-            statusText = "蓝牙已关闭"
+        case .poweredOff:
+            teardownForBluetoothUnavailable(status: "蓝牙已关闭")
+        case .unauthorized:
+            teardownForBluetoothUnavailable(status: "蓝牙权限未允许，去设置 → APEX 打开蓝牙")
+        case .unsupported:
+            teardownForBluetoothUnavailable(status: "此设备不支持蓝牙低功耗")
+        case .resetting:
+            teardownForBluetoothUnavailable(status: "蓝牙正在重置…")
+        case .unknown:
+            teardownForBluetoothUnavailable(status: "蓝牙状态未知，等待系统就绪…")
+        @unknown default:
+            teardownForBluetoothUnavailable(status: "蓝牙状态异常")
         }
+    }
+
+    /// 蓝牙不可用：停扫描/轮询/队列/重连，Session 失效；已保存设备不删，
+    /// poweredOn 后可重新连接，旧任务 generation 已失效不会自动恢复。
+    private func teardownForBluetoothUnavailable(status: String) {
+        scanning = false
+        scanTimeoutWork?.cancel(); scanTimeoutWork = nil
+        central.stopScan()
+        pollTimer?.invalidate(); pollTimer = nil
+        cancelReconnectWork()
+        connectTimeoutWork?.cancel(); connectTimeoutWork = nil
+        pendingAutoConnect = false
+        cancelQueuedCommands()
+        initDone = false; elmReady = false; probing = false
+        notifySessionID = nil
+        machine.invalidateForBluetoothUnavailable(); syncMachine()
+        connectedName = nil
+        statusText = status
     }
 
     /// 状态恢复：App 被系统杀掉后由蓝牙事件唤醒时，恢复之前的连接

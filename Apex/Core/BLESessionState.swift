@@ -67,6 +67,7 @@ struct BLESessionMachine {
     private(set) var probeToken: Int?
     private(set) var protocolSwitchCount: Int = 0
     private(set) var reconnectAttempts: Int = 0
+    private(set) var reconnectGeneration: Int = 0
     private(set) var lastDataAt: Date?
     private(set) var lastValidDataAt: Date?
     private(set) var manualDisconnect: Bool = false
@@ -108,6 +109,7 @@ struct BLESessionMachine {
             staleDisconnectPeripheralIDs.append(old)
         }
         generation += 1
+        reconnectGeneration += 1
         let id = UUID()
         sessionID = id
         self.peripheralID = peripheralID
@@ -237,6 +239,7 @@ struct BLESessionMachine {
     /// 断开/失败：Session 失效，旧队列与回调全部作废。
     mutating func disconnect(manual: Bool, willReconnect: Bool) {
         generation += 1
+        reconnectGeneration += 1
         sessionID = nil
         peripheralID = nil
         probeToken = nil
@@ -249,12 +252,49 @@ struct BLESessionMachine {
 
     mutating func fail() {
         generation += 1
+        reconnectGeneration += 1
         sessionID = nil
         peripheralID = nil
         probeToken = nil
         dataState = .unavailable
         state = .failed
     }
+
+    /// 蓝牙关/权限收回/不支持/重置：Session 与全部旧任务失效，保留手动断开意图。
+    mutating func invalidateForBluetoothUnavailable() {
+        generation += 1
+        reconnectGeneration += 1
+        sessionID = nil
+        peripheralID = nil
+        probeToken = nil
+        dataState = .unavailable
+        lastDataAt = nil
+        lastValidDataAt = nil
+        state = .disconnected
+    }
+
+    /// 安排一次重连：只发 generation 不计数，取消不消耗次数（R2.3）。
+    mutating func scheduleReconnect() -> (delay: Double, generation: Int)? {
+        guard !manualDisconnect, reconnectAttempts < Self.maxReconnectAttempts else { return nil }
+        reconnectGeneration += 1
+        if sessionID == nil { state = .reconnecting }
+        let delay = Self.reconnectDelays[min(reconnectAttempts, Self.reconnectDelays.count - 1)]
+        return (delay, reconnectGeneration)
+    }
+
+    func isReconnectCurrent(_ generation: Int) -> Bool {
+        generation == reconnectGeneration && !manualDisconnect
+    }
+
+    /// 重连任务真正执行时才计数；旧 generation 直接拒绝。
+    mutating func noteReconnectFired(generation: Int) -> Bool {
+        guard isReconnectCurrent(generation),
+              reconnectAttempts < Self.maxReconnectAttempts else { return false }
+        reconnectAttempts += 1
+        return true
+    }
+
+    mutating func cancelReconnect() { reconnectGeneration += 1 }
 
     /// 退避延迟；手动断开或超上限返回 nil（停止重连）。
     mutating func nextReconnectDelay() -> Double? {
@@ -265,6 +305,6 @@ struct BLESessionMachine {
         return delay
     }
 
-    mutating func resetReconnect() { reconnectAttempts = 0 }
+    mutating func resetReconnect() { reconnectAttempts = 0; reconnectGeneration += 1 }
     mutating func setManualDisconnect(_ value: Bool) { manualDisconnect = value }
 }
