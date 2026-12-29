@@ -101,7 +101,7 @@ struct TripView: View {
         reload()
     }
 
-    private func reload() { trips = TripDatabase.shared.allTrips(limit: 200) }
+    private func reload() { trips = TripMerger.merge(TripDatabase.shared.allTrips(limit: 200)) }
 
     private func latestCard(_ t: LocalTrip) -> some View {
         GlassCard {
@@ -155,7 +155,7 @@ struct TripView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(t.startLocation ?? "未知起点") → \(t.endLocation ?? "未知终点")")
                         .font(.subheadline).bold().foregroundColor(.white).lineLimit(1)
-                    Text("\(zhDate(t.startTime)) · \(t.source == "legacy_trail" ? "安吉星" : "GPS")")
+                    Text("\(zhDate(t.startTime)) · \(t.sourceLabel)")
                         .font(.caption).foregroundColor(DT.textAux)
                 }
                 Spacer()

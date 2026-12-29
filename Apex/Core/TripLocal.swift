@@ -33,6 +33,14 @@ struct LocalTrip: Identifiable {
     var incomplete: Bool
     var createdAt: Date
     var updatedAt: Date
+    /// 跨源合并后被吸收的 GPS 行程 id（仅展示层，不入库）：
+    /// 轨迹点/OBD 遥测仍在该 id 下，详情与缩略图据此读取。
+    var mergedGPSID: String? = nil
+
+    var sourceLabel: String {
+        if mergedGPSID != nil { return "安吉星+GPS" }
+        return source == "legacy_trail" ? "安吉星" : "GPS"
+    }
 
     /// 适配原行程 UI 模型（界面不重做，只换数据层）
     var asOnStarTrip: OnStarTrip {
@@ -284,6 +292,15 @@ final class TripDatabase {
             }
             return result
         }
+    }
+
+    /// 合并行程轨迹：GPS 实测轨迹优先，其次安吉星缓存轨迹。
+    func points(for trip: LocalTrip) -> [LocalTripPoint] {
+        if let gpsID = trip.mergedGPSID {
+            let gps = points(tripID: gpsID)
+            if gps.count >= 2 { return gps }
+        }
+        return points(tripID: trip.id)
     }
 
     func insertTelemetry(_ rows: [LocalTripTelemetry]) {
@@ -654,10 +671,71 @@ extension TripRecorder: CLLocationManagerDelegate {
 
 // MARK: - 本地行程读取（列表/详情/月报/评分统一数据源）
 
+/// 跨源去重：同一趟车程会被安吉星 trail 与本地 GPS 各记一条。
+/// 判定同一趟：两段时间重叠 ≥ 较短一段的 50%，且里程接近
+/// （差 ≤ max(0.5km, 较大里程的 25%)；一方无里程时要求开始时间差 ≤10 分钟）。
+/// 合并后只显一条：起终点名/地址/里程/急加减速用安吉星，
+/// GPS 轨迹与 OBD 遥测保留在原 GPS 行程 id 下（mergedGPSID 指向），
+/// 最高车速取两源较大者。原始两条记录不删库，只在展示/统计层合并，
+/// 本周里程与趟数因此不重复计。正在记录的 GPS 行程不参与合并。
+/// 安吉星重复刷新仍靠 legacy_id 唯一键去重，与本合并互不影响。
+enum TripMerger {
+    static func merge(_ trips: [LocalTrip]) -> [LocalTrip] {
+        let legacy = trips.filter { $0.source == "legacy_trail" }
+        let gpsTrips = trips.filter { $0.source == "local_gps" && $0.endTime != nil }
+        var usedLegacy = Set<String>()
+        var absorbedGPS = Set<String>()
+        var mergedByLegacyID: [String: LocalTrip] = [:]
+        for gps in gpsTrips.sorted(by: { $0.startTime < $1.startTime }) {
+            var best: (trip: LocalTrip, score: Double)?
+            for leg in legacy where !usedLegacy.contains(leg.id) {
+                guard let score = matchScore(legacy: leg, gps: gps) else { continue }
+                if best == nil || score > best!.score { best = (leg, score) }
+            }
+            guard let leg = best?.trip else { continue }
+            usedLegacy.insert(leg.id)
+            absorbedGPS.insert(gps.id)
+            var m = leg
+            m.mergedGPSID = gps.id
+            m.maxSpeedKmh = [leg.maxSpeedKmh, gps.maxSpeedKmh].compactMap { $0 }.max()
+            if m.fuelConsumptionL == nil { m.fuelConsumptionL = gps.fuelConsumptionL }
+            if m.averageSpeedKmh == nil { m.averageSpeedKmh = gps.averageSpeedKmh }
+            m.incomplete = leg.incomplete && gps.incomplete
+            mergedByLegacyID[leg.id] = m
+        }
+        return trips.compactMap { t in
+            if absorbedGPS.contains(t.id) { return nil }
+            return mergedByLegacyID[t.id] ?? t
+        }.sorted { $0.startTime > $1.startTime }
+    }
+
+    private static func interval(_ t: LocalTrip) -> (start: Date, end: Date) {
+        let end = t.endTime ?? t.startTime.addingTimeInterval(t.durationSec ?? 0)
+        return (t.startTime, max(end, t.startTime))
+    }
+
+    /// 匹配分（越大越像同一趟）；不匹配返回 nil
+    private static func matchScore(legacy: LocalTrip, gps: LocalTrip) -> Double? {
+        let a = interval(legacy), b = interval(gps)
+        let overlap = min(a.end, b.end).timeIntervalSince(max(a.start, b.start))
+        let shorter = min(a.end.timeIntervalSince(a.start), b.end.timeIntervalSince(b.start))
+        guard shorter > 0, overlap >= shorter * 0.5 else { return nil }
+        var distanceScore = 0.0
+        if let d1 = legacy.distanceKm, let d2 = gps.distanceKm, d1 > 0, d2 > 0 {
+            let diff = abs(d1 - d2)
+            guard diff <= max(0.5, max(d1, d2) * 0.25) else { return nil }
+            distanceScore = 1 - diff / max(d1, d2)
+        } else {
+            guard abs(legacy.startTime.timeIntervalSince(gps.startTime)) <= 600 else { return nil }
+        }
+        return overlap / shorter + distanceScore
+    }
+}
+
 enum TripLocalStore {
-    /// 全部行程按开始时间倒序，适配原 UI 模型
+    /// 全部行程按开始时间倒序（跨源去重合并后），适配原 UI 模型
     static func allAsOnStarTrips() -> [OnStarTrip] {
-        TripDatabase.shared.allTrips().map { $0.asOnStarTrip }
+        TripMerger.merge(TripDatabase.shared.allTrips()).map { $0.asOnStarTrip }
     }
 
     static func grouped() -> [(date: String, trips: [OnStarTrip])] {

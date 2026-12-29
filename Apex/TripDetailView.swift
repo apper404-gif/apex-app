@@ -99,7 +99,7 @@ struct TripDetailView: View {
                 }
                 fuelSection
                 costSection
-                Text("\(trip.source == "legacy_trail" ? "数据由安吉星提供" : "本地 GPS 记录") · 轨迹点 \(coords.count) 个")
+                Text("\(trip.mergedGPSID != nil ? "安吉星 + 本地 GPS 合并" : trip.source == "legacy_trail" ? "数据由安吉星提供" : "本地 GPS 记录") · 轨迹点 \(coords.count) 个")
                     .font(.caption2).foregroundColor(DT.textAux)
             }
             .padding(DT.pagePadding)
@@ -493,7 +493,7 @@ struct TripDetailView: View {
     /// 用本机 Keychain 凭据拉 trail 轨迹并缓存回本地库，下次直接本地读。
     @MainActor
     private func loadTrack() async {
-        let local = TripDatabase.shared.points(tripID: trip.id)
+        let local = TripDatabase.shared.points(for: trip)
         if local.count >= 2 {
             coords = local.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
         } else if trip.source == "legacy_trail",

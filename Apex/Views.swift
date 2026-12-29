@@ -84,7 +84,7 @@ private struct TripTrackThumbnail: View {
     }
     @MainActor
     private func load() async {
-        let local = TripDatabase.shared.points(tripID: trip.id)
+        let local = TripDatabase.shared.points(for: trip)
         if local.count >= 2 {
             coords = local.map { ($0.latitude, $0.longitude) }
         } else if trip.source == "legacy_trail",
@@ -208,7 +208,7 @@ struct HomeView: View {
             }
             .background(ApexBackground())
             .navigationBarHidden(true)
-            .onAppear { latestTrip = TripDatabase.shared.allTrips(limit: 1).first }
+            .onAppear { latestTrip = TripMerger.merge(TripDatabase.shared.allTrips(limit: 50)).first }
             .sheet(isPresented: $showMine) {
                 NavigationStack { MineView() }
             }
