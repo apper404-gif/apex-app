@@ -460,7 +460,9 @@ final class TripRecorder: NSObject, ObservableObject {
     private var autoStarted = false
 
     override init() {
-        autoRecordEnabled = UserDefaults.standard.bool(forKey: "gpsAutoRecordEnabled")
+        // GPS 自动记录默认关，已开过的也重置为关（行程页开关已移除）
+        autoRecordEnabled = false
+        UserDefaults.standard.set(false, forKey: "gpsAutoRecordEnabled")
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -764,52 +766,5 @@ enum TripLocalStore {
                            altitude: nil, speedKmh: $0.speed,
                            timestamp: f.date(from: $0.time) ?? Date())
         })
-    }
-}
-
-// MARK: - 行程记录卡（行程页顶部，状态明示）
-
-struct TripRecordCard: View {
-    @ObservedObject private var recorder = TripRecorder.shared
-    @ObservedObject private var migration = TripMigrationService.shared
-
-    var body: some View {
-        DCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Image(systemName: "location.circle")
-                        .foregroundColor(DT.accent)
-                    Text("GPS 行程记录").font(.subheadline).bold().foregroundColor(.white)
-                    Spacer()
-                    Text(recorder.state.rawValue)
-                        .font(.caption).foregroundColor(
-                            recorder.isRecording ? DT.accent : DT.textSub)
-                }
-                if recorder.isRecording {
-                    Text(String(format: "已记录 %.1f km", recorder.distanceKm)
-                         + (recorder.currentSpeedKmh.map { String(format: " · %.0f km/h", $0) } ?? ""))
-                        .font(.caption).foregroundColor(DT.textSub)
-                }
-                if let t = recorder.statusText {
-                    Text(t).font(.caption2).foregroundColor(DT.textAux)
-                }
-                HStack(spacing: 12) {
-                    Button(recorder.isRecording ? "结束并保存" : "开始记录") {
-                        if recorder.isRecording { recorder.stop() }
-                        else { recorder.start() }
-                    }
-                    .font(.subheadline).bold()
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 18).padding(.vertical, 9)
-                    .background(DT.accent).clipShape(Capsule())
-                    Toggle("OBD连接自动记录", isOn: $recorder.autoRecordEnabled)
-                        .font(.caption).foregroundColor(DT.textSub)
-                        .tint(DT.accent)
-                }
-                if let m = migration.statusText {
-                    Text(m).font(.caption2).foregroundColor(DT.textAux)
-                }
-            }
-        }
     }
 }

@@ -16,7 +16,6 @@ struct TripView: View {
                 VStack(alignment: .leading, spacing: DT.cardSpacing) {
                     PageHeader(title: "行程", subtitle: "本地 GPS · 安吉星历史行程")
                     trailRefreshCard
-                    TripRecordCard()
                     if let t = trips.first {
                         NavigationLink { TripDetailView(trip: t) } label: { latestCard(t) }
                             .buttonStyle(.plain)
