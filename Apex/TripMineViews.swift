@@ -12,6 +12,8 @@ struct TripView: View {
         case distance = "里程", duration = "时长", count = "趟数"
     }
     @ObservedObject private var migration = TripMigrationService.shared
+    // 观察实测耗油样本：OBD 积分样本到达后四卡油耗自动刷新（与详情页同一数据源）
+    @ObservedObject private var obdFuelUse = OBDFuelUseStore.shared
     @State private var trips: [LocalTrip] = []
     @State private var scope: Scope = .week
     @State private var trendMetric: TrendMetric = .distance
@@ -105,17 +107,35 @@ struct TripView: View {
 
     private func reload() { trips = TripMerger.merge(TripDatabase.shared.allTrips(limit: 10000)) }
 
-    // MARK: 范围
+    // MARK: 范围（四卡/趋势/列表共用同一区间，周一为一周开始、上海时区，照 DriveOS）
+    // 此前四卡用系统默认（周日开始）、趋势写死周一：周日行程进四卡却落不进趋势桶。
+    private static var tripCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2 // 周一
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return cal
+    }
+
+    private var scopeInterval: DateInterval {
+        let cal = Self.tripCalendar
+        let now = Date()
+        let unit: Calendar.Component = scope == .week ? .weekOfYear : scope == .month ? .month : .year
+        if let interval = cal.dateInterval(of: unit, for: now) { return interval }
+        return DateInterval(start: now, end: now)
+    }
+
     private var scopedTrips: [LocalTrip] {
-        let cal = Calendar.current
-        switch scope {
-        case .week:
-            return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .weekOfYear) }
-        case .month:
-            return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .month) }
-        case .year:
-            return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .year) }
-        }
+        let interval = scopeInterval
+        return trips.filter { $0.startTime >= interval.start && $0.startTime < interval.end }
+    }
+
+    /// 单趟实测耗油（与详情页同一口径）：OBD 燃油流量/MAF 积分样本起终作差优先，
+    /// 本地行程已有实测值兜底；都无为 nil，不估算。安吉星行程 fuelConsumptionL 恒为
+    /// nil（接口无耗油字段），此前四卡只读该字段，所以永远 --。
+    private func measuredFuelLiters(_ trip: LocalTrip) -> Double? {
+        if let end = trip.endTime,
+           let m = obdFuelUse.measured(start: trip.startTime, end: end) { return m.liters }
+        return trip.fuelConsumptionL
     }
 
     /// 三档切换照截图：独立胶囊，选中荧光底黑字，默认本周
@@ -145,9 +165,12 @@ struct TripView: View {
         let hasKm = scoped.contains { $0.distanceKm != nil }
         let totalSec = scoped.reduce(0) { $0 + ($1.durationSec ?? 0) }
         let hasDuration = scoped.contains { $0.durationSec != nil }
-        let fuelTrips = scoped.filter { $0.fuelConsumptionL != nil }
-        let totalFuel = fuelTrips.reduce(0) { $0 + ($1.fuelConsumptionL ?? 0) }
-        let fuelKm = fuelTrips.reduce(0) { $0 + ($1.distanceKm ?? 0) }
+        // 油耗汇总接详情页实测耗油：只有有实测的行程参与，平均油耗只按其实测里程算
+        let fuelTrips: [(trip: LocalTrip, liters: Double)] = scoped.compactMap { t in
+            measuredFuelLiters(t).map { (t, $0) }
+        }
+        let totalFuel = fuelTrips.reduce(0) { $0 + $1.liters }
+        let fuelKm = fuelTrips.reduce(0) { $0 + ($1.trip.distanceKm ?? 0) }
         let avgText = (!fuelTrips.isEmpty && fuelKm > 0)
             ? String(format: "%.1f", totalFuel / fuelKm * 100) : "--"
         let fuelText = fuelTrips.isEmpty ? "--" : String(format: "%.1f", totalFuel)
@@ -180,6 +203,7 @@ struct TripView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(value).font(.system(size: 24, weight: .bold, design: .rounded))
                             .foregroundColor(.white).monospacedDigit().lineLimit(1)
+                            .minimumScaleFactor(0.65)
                         if !unit.isEmpty {
                             Text(unit).font(.subheadline).foregroundColor(DT.textSub)
                         }
@@ -205,8 +229,7 @@ struct TripView: View {
     }
 
     private var trendBuckets: [Bucket] {
-        var cal = Calendar.current
-        cal.firstWeekday = 2 // 周一为一周开始
+        let cal = Self.tripCalendar // 与四卡/列表同一日历同一区间
         let now = Date()
         func metric(_ list: [LocalTrip]) -> Double {
             switch trendMetric {
@@ -217,7 +240,7 @@ struct TripView: View {
         }
         switch scope {
         case .week:
-            guard let start = cal.dateInterval(of: .weekOfYear, for: now)?.start else { return [] }
+            let start = scopeInterval.start
             let names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
             return (0..<7).map { i in
                 let day = cal.date(byAdding: .day, value: i, to: start) ?? start
