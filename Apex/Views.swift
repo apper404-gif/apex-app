@@ -44,7 +44,6 @@ private struct TripTrackThumbnail: View {
     @State private var loaded = false
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05))
             if coords.count >= 2 {
                 Canvas { ctx, size in
                     let lats = coords.map(\.lat), lons = coords.map(\.lon)
@@ -79,7 +78,6 @@ private struct TripTrackThumbnail: View {
             }
         }
         .frame(width: 104, height: 68)
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 1))
         .task(id: trip.id) { await load() }
     }
     @MainActor
