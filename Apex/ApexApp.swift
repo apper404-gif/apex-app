@@ -24,7 +24,7 @@ struct ContentView: View {
         return 0
     }()
     var body: some View {
-        // 原生 TabView：iOS 26 系统自动液态玻璃悬浮胶囊栏
+        // 原生 TabView：iOS 26+ 系统自动 Liquid Glass 悬浮胶囊栏（按压放大/滑动切换为系统行为），不自绘底栏
         TabView(selection: $tab) {
             HomeView(tab: $tab)
                 .tabItem { Label("首页", systemImage: "house") }.tag(0)
@@ -38,6 +38,5 @@ struct ContentView: View {
                 .tabItem { Label("行程", systemImage: "map") }.tag(4)
         }
         .tint(DT.accent)
-        .environment(\.font, .system(size: 11, weight: .medium))
     }
 }
