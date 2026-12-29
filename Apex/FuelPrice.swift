@@ -237,7 +237,7 @@ final class FuelPriceService: ObservableObject {
     }
 
     /// 解析官方表格：92#国VIB汽油 10314 7.77 10014（吨价、升价、批发吨价）。
-    static func parseOfficial(_ html: String) -> OfficialFuelPrice? {
+    private static func parseOfficial(_ html: String) -> OfficialFuelPrice? {
         let text = plainText(html).filter { !$0.isWhitespace }
         func literPrice(_ grade: Int) -> Double? {
             let pattern = "\(grade)#国VIB汽油([0-9]{4,5})([0-9]+\\.[0-9]{2})([0-9]{4,5})"
@@ -270,7 +270,7 @@ final class FuelPriceService: ObservableObject {
     }
 
     /// 解析江苏行：江苏油价 7.77 8.26 10.33 7.42，并要求带价格更新时间。
-    static func parseMarket(_ html: String) -> MarketFuelPrice? {
+    private static func parseMarket(_ html: String) -> MarketFuelPrice? {
         let text = plainText(html)
         let rowPattern = #"江苏油价\s*([0-9]+\.[0-9]{2})\s+([0-9]+\.[0-9]{2})\s+([0-9]+\.[0-9]{2}|-)\s+([0-9]+\.[0-9]{2})"#
         guard let p92Text = firstCapture(rowPattern, in: text, group: 1),
