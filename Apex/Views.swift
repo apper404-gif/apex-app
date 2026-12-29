@@ -148,12 +148,12 @@ struct HomeView: View {
                                     .font(.system(size: 22, weight: .heavy, design: .rounded))
                                     .foregroundColor(DT.accent)
                             }
-                            Image(systemName: "car.side.fill")
-                                .font(.system(size: 92))
-                                .foregroundStyle(LinearGradient(
-                                    colors: [.white.opacity(0.92), .white.opacity(0.30)],
-                                    startPoint: .top, endPoint: .bottom))
+                            Image("CT5Side")
+                                .resizable()
+                                .scaledToFit()
                                 .frame(maxWidth: .infinity)
+                                .frame(height: 118)
+                                .padding(.horizontal, 6)
                             HStack {
                                 Text(vehiclePlate.isEmpty ? "未填车牌" : vehiclePlate)
                                     .font(.caption).foregroundColor(DT.textSub)
