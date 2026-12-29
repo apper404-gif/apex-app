@@ -1,16 +1,20 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 05 行程（本地 GPS + 安吉星 trail 历史行程刷新预留）
-// 凭据只存手机 Keychain，行程只存手机本地 SQLite；工程与仓库内无任何凭据/行程数据。
+// MARK: - 05 行程（按 DriveOS 行程页截图重构）
+// 本周/本月/今年切换驱动四卡、趋势、历史列表；安吉星刷新/凭据在「我的」设置里，
+// 行程页右上刷新按钮只触发刷新。凭据只存 Keychain，行程只存本地 SQLite。
 struct TripView: View {
-    /// 四卡统计范围：只切四卡，行程列表保持全部
-    enum StatsScope: String, CaseIterable {
-        case week = "本周", month = "本月", all = "全部"
+    enum Scope: String, CaseIterable {
+        case week = "本周", month = "本月", year = "今年"
+    }
+    enum TrendMetric: String, CaseIterable {
+        case distance = "里程", duration = "时长", count = "趟数"
     }
     @ObservedObject private var migration = TripMigrationService.shared
     @State private var trips: [LocalTrip] = []
-    @State private var statsScope: StatsScope = .month
+    @State private var scope: Scope = .week
+    @State private var trendMetric: TrendMetric = .distance
     @State private var showTrailLogin = false
     @State private var trailStatus = ""
     @AppStorage("apex.trailLastSuccessAt") private var lastSuccessAt: Double = 0
@@ -19,178 +23,128 @@ struct TripView: View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: DT.cardSpacing) {
-                    PageHeader(title: "行程", subtitle: "本地 GPS · 安吉星历史行程")
-                    trailRefreshCard
-                    if let t = trips.first {
-                        NavigationLink { TripDetailView(trip: t) } label: { latestCard(t) }
-                            .buttonStyle(.plain)
+                    header
+                    if migration.migrating {
+                        Text("刷新中，正在拉取安吉星行程…")
+                            .font(.caption).foregroundColor(DT.textSub)
+                    } else if !trailStatus.isEmpty {
+                        Text(trailStatus).font(.caption).foregroundColor(DT.textSub)
+                    } else if lastSuccessAt > 0 {
+                        Text("上次更新 \(zhDate(Date(timeIntervalSince1970: lastSuccessAt)))")
+                            .font(.caption).foregroundColor(DT.textAux)
                     }
+                    scopePicker
                     totalStats
-                    weekStats
-                    ForEach(trips.prefix(10)) { trip in
-                        NavigationLink { TripDetailView(trip: trip) } label: { tripRow(trip) }
-                            .buttonStyle(.plain)
-                    }
-                    if trips.isEmpty {
-                        GlassCard(radius: 24) {
-                            Text("暂无行程记录").font(.caption).foregroundColor(DT.textSub)
-                        }
-                    }
+                    trendCard
+                    historySection
+                    scoreCard
                 }
                 .padding(DT.pagePadding)
             }
             .background(ApexBackground())
             .navigationBarHidden(true)
-            .onAppear { reload() }
+            .onAppear {
+                reload()
+                // 打开行程页自动刷新：距上次成功 >10 分钟才刷，防频繁请求
+                if Date().timeIntervalSince1970 - lastSuccessAt > 600 {
+                    Task { await refreshTrail(auto: true) }
+                }
+            }
+            .refreshable {
+                await refreshTrail()
+            }
             .sheet(isPresented: $showTrailLogin) {
                 TrailLoginView { reload() }
             }
         }
     }
 
-    private var trailRefreshCard: some View {
-        GlassCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                        .foregroundColor(DT.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("安吉星行程数据").foregroundColor(.white).bold()
-                        Text(trailStatusText).font(.caption).foregroundColor(DT.textSub)
+    // MARK: 头部：标题+副标题+右上刷新
+    private var header: some View {
+        HStack(alignment: .top) {
+            PageHeader(title: "行程", subtitle: "记录每一次出发与抵达")
+            Spacer()
+            Button {
+                Task { await refreshTrail() }
+            } label: {
+                Group {
+                    if migration.migrating {
+                        ProgressView().tint(DT.accent)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundColor(DT.accent)
                     }
-                    Spacer()
-                    if migration.migrating { ProgressView().tint(DT.accent) }
                 }
-                HStack(spacing: 12) {
-                    Button(migration.migrating ? "刷新中…" : "刷新行程") {
-                        Task { await refreshTrail() }
-                    }
-                    .font(.subheadline).bold().foregroundColor(.black)
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(migration.migrating ? DT.textAux : DT.accent, in: Capsule())
-                    .disabled(migration.migrating)
-                    Button(TrailCredentials.load() == nil ? "填入凭据" : "更新凭据") {
-                        showTrailLogin = true
-                    }
-                    .font(.subheadline).foregroundColor(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(Color.white.opacity(0.10), in: Capsule())
-                }
+                .frame(width: 52, height: 52)
+                .background(DT.accent.opacity(0.16), in: Circle())
+                .contentShape(Circle())
             }
+            .buttonStyle(PressScaleStyle())
+            .disabled(migration.migrating)
         }
     }
 
-    private var trailStatusText: String {
-        if migration.migrating { return "刷新中，正在拉取安吉星行程…" }
-        if !trailStatus.isEmpty { return trailStatus }
-        if TrailCredentials.load() == nil { return "未填凭据，历史行程不可用（凭据只存本机 Keychain）" }
-        if lastSuccessAt > 0 {
-            return "上次刷新成功 \(zhDate(Date(timeIntervalSince1970: lastSuccessAt)))"
-        }
-        return "凭据已填，可刷新历史行程"
-    }
-
+    /// 刷新机制：手动按钮/下拉/打开页自动（>10分钟）共用；
+    /// 成功记更新时间，失败显示原因并保留旧数据（不清空列表）。
     @MainActor
-    private func refreshTrail() async {
+    private func refreshTrail(auto: Bool = false) async {
+        guard !migration.migrating else { return }
         guard TrailCredentials.load() != nil else {
-            trailStatus = "未填凭据，先填入安吉星凭据"
+            if auto { return } // 自动刷新无凭据静默，不弹窗打扰
+            trailStatus = "未填凭据，先在「我的」里填入安吉星凭据"
             showTrailLogin = true
             return
         }
         trailStatus = ""
         await migration.migrateIfNeeded(force: true)
         if let s = migration.statusText {
-            trailStatus = s
-            if s.contains("迁移完成") { lastSuccessAt = Date().timeIntervalSince1970 }
+            if s.contains("迁移完成") {
+                lastSuccessAt = Date().timeIntervalSince1970
+                trailStatus = "已更新 \(zhDate(Date()))"
+            } else {
+                trailStatus = "刷新失败：\(s)（已保留本地行程）"
+            }
         }
         reload()
     }
 
     private func reload() { trips = TripMerger.merge(TripDatabase.shared.allTrips(limit: 10000)) }
 
-    private func latestCard(_ t: LocalTrip) -> some View {
-        GlassCard {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("最近一次行程").font(.caption).foregroundColor(DT.textSub)
-                    Spacer()
-                    Text(zhDate(t.startTime)).font(.caption).foregroundColor(DT.textSub)
-                }
-                Text(t.distanceKm.map { String(format: "%.1f km", $0) } ?? "-- km")
-                    .font(.system(size: 34, weight: .bold, design: .rounded))
-                    .foregroundColor(.white).monospacedDigit()
-                Text("\(t.startLocation ?? "未知起点") → \(t.endLocation ?? "未知终点")")
-                    .font(.caption).foregroundColor(DT.textSub).lineLimit(1)
-            }
-        }
-    }
-
-    private var weekStats: some View {
-        let cal = Calendar.current
-        let week = trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .weekOfYear) }
-        let km = week.reduce(0) { $0 + ($1.distanceKm ?? 0) }
-        let maxRpmText = "--"
-        return HStack(spacing: DT.cardSpacing) {
-            GlassCard(radius: 24) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("本周里程").font(.caption).foregroundColor(DT.textSub)
-                    Text(week.isEmpty ? "-- km" : String(format: "%.0f km", km))
-                        .font(.title3).bold().foregroundColor(.white).monospacedDigit()
-                }
-            }
-            GlassCard(radius: 24) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("本周行程").font(.caption).foregroundColor(DT.textSub)
-                    Text("\(week.count) 趟").font(.title3).bold().foregroundColor(.white)
-                }
-            }
-            GlassCard(radius: 24) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("最高转速").font(.caption).foregroundColor(DT.textSub)
-                    Text(maxRpmText).font(.title3).bold().foregroundColor(.white)
-                }
-            }
-        }
-    }
-
-    /// 四卡统计范围内的行程（按开始时间）
+    // MARK: 范围
     private var scopedTrips: [LocalTrip] {
         let cal = Calendar.current
-        switch statsScope {
+        switch scope {
         case .week:
             return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .weekOfYear) }
         case .month:
             return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .month) }
-        case .all:
-            return trips
+        case .year:
+            return trips.filter { cal.isDate($0.startTime, equalTo: Date(), toGranularity: .year) }
         }
     }
 
-    /// 分段切换：本周 / 本月 / 全部（默认本月）
-    private var statsScopePicker: some View {
-        HStack(spacing: 4) {
-            ForEach(StatsScope.allCases, id: \.self) { scope in
+    /// 三档切换照截图：独立胶囊，选中荧光底黑字，默认本周
+    private var scopePicker: some View {
+        HStack(spacing: 10) {
+            ForEach(Scope.allCases, id: \.self) { s in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { statsScope = scope }
+                    withAnimation(.easeInOut(duration: 0.2)) { scope = s }
                 } label: {
-                    Text(scope.rawValue)
+                    Text(s.rawValue)
                         .font(.subheadline).bold()
-                        .foregroundColor(statsScope == scope ? .black : DT.textSub)
+                        .foregroundColor(scope == s ? .black : DT.textSub)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(statsScope == scope ? DT.accent : Color.clear, in: Capsule())
+                        .padding(.vertical, 12)
+                        .background(scope == s ? DT.accent : Color.white.opacity(0.07), in: Capsule())
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(4)
-        .background(Color.white.opacity(0.07), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 1)
-            .allowsHitTesting(false))
     }
 
-    /// 累计四卡（照截图）：合并去重后按所选范围汇总；油耗/耗油无实测显 --，不估算
+    // MARK: 四卡（跟随切换；油耗/耗油无实测显 --，不估算）
     private var totalStats: some View {
         let scoped = scopedTrips
         let totalKm = scoped.reduce(0) { $0 + ($1.distanceKm ?? 0) }
@@ -204,7 +158,6 @@ struct TripView: View {
             ? String(format: "%.1f", totalFuel / fuelKm * 100) : "--"
         let fuelText = fuelTrips.isEmpty ? "--" : String(format: "%.1f", totalFuel)
         return VStack(spacing: DT.cardSpacing) {
-            statsScopePicker
             HStack(spacing: DT.cardSpacing) {
                 totalCard(icon: "road.lanes",
                           value: hasKm ? String(format: "%.0f", totalKm) : "--",
@@ -250,21 +203,240 @@ struct TripView: View {
         return "\(totalMin / 60) 小时 \(totalMin % 60) 分"
     }
 
-    private func tripRow(_ t: LocalTrip) -> some View {
+    // MARK: 行程趋势（真实聚合：本周按天周一至周日 / 本月按日 / 今年按月）
+    private struct Bucket: Identifiable {
+        let id: Int
+        let label: String
+        let value: Double
+    }
+
+    private var trendBuckets: [Bucket] {
+        var cal = Calendar.current
+        cal.firstWeekday = 2 // 周一为一周开始
+        let now = Date()
+        func metric(_ list: [LocalTrip]) -> Double {
+            switch trendMetric {
+            case .distance: return list.reduce(0) { $0 + ($1.distanceKm ?? 0) }
+            case .duration: return list.reduce(0) { $0 + ($1.durationSec ?? 0) } / 3600
+            case .count: return Double(list.count)
+            }
+        }
+        switch scope {
+        case .week:
+            guard let start = cal.dateInterval(of: .weekOfYear, for: now)?.start else { return [] }
+            let names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+            return (0..<7).map { i in
+                let day = cal.date(byAdding: .day, value: i, to: start) ?? start
+                let list = scopedTrips.filter { cal.isDate($0.startTime, inSameDayAs: day) }
+                return Bucket(id: i, label: names[i], value: metric(list))
+            }
+        case .month:
+            let days = cal.range(of: .day, in: .month, for: now)?.count ?? 30
+            return (1...days).map { d in
+                let list = scopedTrips.filter { cal.component(.day, from: $0.startTime) == d }
+                return Bucket(id: d, label: "\(d)", value: metric(list))
+            }
+        case .year:
+            return (1...12).map { m in
+                let list = scopedTrips.filter { cal.component(.month, from: $0.startTime) == m }
+                return Bucket(id: m, label: "\(m)月", value: metric(list))
+            }
+        }
+    }
+
+    private var trendCard: some View {
+        let buckets = trendBuckets
+        let maxV = buckets.map(\.value).max() ?? 0
+        return GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("行程趋势").font(.headline).foregroundColor(.white)
+                    Spacer()
+                    Menu {
+                        ForEach(TrendMetric.allCases, id: \.self) { m in
+                            Button(m.rawValue) { trendMetric = m }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(trendMetric.rawValue)
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
+                        .font(.subheadline).foregroundColor(DT.textSub)
+                    }
+                }
+                if maxV <= 0 {
+                    Text("暂无数据").font(.subheadline).foregroundColor(DT.textAux)
+                        .frame(maxWidth: .infinity).padding(.vertical, 42)
+                } else {
+                    HStack(alignment: .bottom, spacing: scope == .month ? 2 : 8) {
+                        ForEach(buckets) { b in
+                            VStack(spacing: 6) {
+                                if scope != .month {
+                                    Text(b.value > 0 ? trendValueText(b.value) : "")
+                                        .font(.caption2).foregroundColor(DT.textSub)
+                                        .lineLimit(1).minimumScaleFactor(0.7)
+                                }
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(b.value > 0 ? DT.accent : Color.white.opacity(0.08))
+                                    .frame(height: max(4, 110 * b.value / maxV))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .frame(height: scope == .month ? 116 : 140, alignment: .bottom)
+                }
+                HStack(spacing: scope == .month ? 2 : 8) {
+                    ForEach(buckets) { b in
+                        Text(scope == .month && b.id % 5 != 1 && b.id != buckets.count ? "" : b.label)
+                            .font(.caption2).foregroundColor(DT.textAux)
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+    }
+
+    private func trendValueText(_ v: Double) -> String {
+        switch trendMetric {
+        case .distance: return String(format: "%.0f", v)
+        case .duration: return String(format: "%.1fh", v)
+        case .count: return "\(Int(v))"
+        }
+    }
+
+    // MARK: 历史行程（列表跟随所选范围，全部记录进全列表）
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: DT.cardSpacing) {
+            HStack {
+                Text("历史行程").font(.headline).foregroundColor(.white)
+                Spacer()
+                NavigationLink {
+                    AllTripsView(trips: trips)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("全部记录")
+                        Image(systemName: "chevron.right").font(.caption2)
+                    }
+                    .font(.subheadline).foregroundColor(DT.textSub)
+                }
+            }
+            if scopedTrips.isEmpty {
+                GlassCard(radius: 24) {
+                    Text("\(scope.rawValue)暂无行程").font(.subheadline).foregroundColor(DT.textSub)
+                }
+            } else {
+                ForEach(scopedTrips.prefix(10)) { trip in
+                    NavigationLink { TripDetailView(trip: trip) } label: { TripRowView(trip: trip) }
+                        .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: 驾驶评分（DriveOS 公式；无可评分行程显 -- 空柱，不伪造）
+    static func tripScore(_ t: LocalTrip) -> Int? {
+        guard let a0 = t.harshAccel, let b0 = t.harshBrake,
+              let km = t.distanceKm, km >= 1 else { return nil }
+        let a = Double(max(a0, 0)) * 100 / km
+        let b = Double(max(b0, 0)) * 100 / km
+        return Int(max(0, 100 - min(40, a) - min(40, b * 1.25)).rounded())
+    }
+
+    private func monthAvgScore(_ date: Date) -> Int? {
+        let cal = Calendar.current
+        let scores = trips
+            .filter { cal.isDate($0.startTime, equalTo: date, toGranularity: .month) }
+            .compactMap { Self.tripScore($0) }
+        guard !scores.isEmpty else { return nil }
+        return Int((Double(scores.reduce(0, +)) / Double(scores.count)).rounded())
+    }
+
+    private var scoreCard: some View {
+        let cal = Calendar.current
+        let months: [(label: String, score: Int?)] = (0..<6).reversed().map { back in
+            let d = cal.date(byAdding: .month, value: -back, to: Date()) ?? Date()
+            return ("\(cal.component(.month, from: d))月", monthAvgScore(d))
+        }
+        let thisMonth = monthAvgScore(Date())
+        return GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("驾驶评分").font(.headline).foregroundColor(.white)
+                    Spacer()
+                    Text("本月均分").font(.caption).foregroundColor(DT.textSub)
+                    if let s = thisMonth {
+                        Text("\(s)").font(.system(size: 26, weight: .bold, design: .rounded))
+                            .foregroundColor(DT.ok).monospacedDigit()
+                        Text(s >= 90 ? "优秀" : s >= 75 ? "良好" : s >= 60 ? "一般" : "待改进")
+                            .font(.subheadline).bold().foregroundColor(DT.ok)
+                    } else {
+                        Text("--").font(.system(size: 26, weight: .bold, design: .rounded))
+                            .foregroundColor(DT.textAux)
+                    }
+                }
+                HStack(alignment: .bottom, spacing: 12) {
+                    ForEach(Array(months.enumerated()), id: \.offset) { _, m in
+                        VStack(spacing: 6) {
+                            Text(m.score.map(String.init) ?? "--")
+                                .font(.caption).bold()
+                                .foregroundColor(m.score == nil ? DT.textAux : .white)
+                                .monospacedDigit()
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(m.score == nil ? Color.white.opacity(0.06) : DT.ok)
+                                .frame(height: m.score.map { max(10, 100 * Double($0) / 100) } ?? 100)
+                            Text(m.label).font(.caption).foregroundColor(DT.textAux)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 行程行（行程页与全部记录共用）
+struct TripRowView: View {
+    let trip: LocalTrip
+    var body: some View {
         GlassCard(radius: 24) {
             HStack(spacing: 12) {
                 Image(systemName: "mappin.circle").font(.title3).foregroundColor(DT.accent)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("\(t.startLocation ?? "未知起点") → \(t.endLocation ?? "未知终点")")
+                    Text("\(trip.startLocation ?? "未知起点") → \(trip.endLocation ?? "未知终点")")
                         .font(.subheadline).bold().foregroundColor(.white).lineLimit(1)
-                    Text("\(zhDate(t.startTime)) · \(t.sourceLabel)")
+                    Text("\(zhDate(trip.startTime)) · \(trip.sourceLabel)")
                         .font(.caption).foregroundColor(DT.textAux)
                 }
                 Spacer()
-                Text(t.distanceKm.map { String(format: "%.1f km", $0) } ?? "-- km")
+                Text(trip.distanceKm.map { String(format: "%.1f km", $0) } ?? "-- km")
                     .font(.subheadline).bold().foregroundColor(DT.accent).monospacedDigit()
             }
         }
+    }
+}
+
+/// 全部记录
+struct AllTripsView: View {
+    let trips: [LocalTrip]
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: DT.cardSpacing) {
+                PageHeader(title: "全部记录", subtitle: "共 \(trips.count) 趟")
+                if trips.isEmpty {
+                    GlassCard(radius: 24) {
+                        Text("暂无行程记录").font(.subheadline).foregroundColor(DT.textSub)
+                    }
+                }
+                ForEach(trips) { trip in
+                    NavigationLink { TripDetailView(trip: trip) } label: { TripRowView(trip: trip) }
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(DT.pagePadding)
+        }
+        .background(ApexBackground())
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -468,6 +640,9 @@ struct TrailLoginView: View {
 // MARK: - 06 我的
 struct MineView: View {
     @ObservedObject private var obd = TelemetryStore.shared
+    @ObservedObject private var migration = TripMigrationService.shared
+    @State private var trailStatus = ""
+    @AppStorage("apex.trailLastSuccessAt") private var lastSuccessAt: Double = 0
     @State private var showTrailLogin = false
     @State private var showOBD = false
     @AppStorage("apex.vehicleName") private var vehicleName = "凯迪拉克 CT5"
@@ -492,9 +667,7 @@ struct MineView: View {
                 menuRow("OBD 设备", obd.isConnected ? "\(obd.connectedName ?? "OBD") · 已连接" : obd.statusText) {
                     showOBD = true
                 }
-                menuRow("安吉星凭据", TrailCredentials.load() == nil ? "未填 · 历史行程不可用" : "已填 · 只存本机 Keychain") {
-                    showTrailLogin = true
-                }
+                trailCard
                 GlassCard(radius: 24) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("数据与隐私").foregroundColor(.white).bold()
@@ -506,7 +679,7 @@ struct MineView: View {
                     HStack {
                         Text("关于 APEX").foregroundColor(.white).bold()
                         Spacer()
-                        Text("v1.0").font(.caption).foregroundColor(DT.textSub)
+                        Text("v1.0.3").font(.caption).foregroundColor(DT.textSub)
                     }
                 }
             }
@@ -517,6 +690,69 @@ struct MineView: View {
         .sheet(isPresented: $showTrailLogin) { TrailLoginView() }
         .sheet(isPresented: $showOBD) { NavigationStack { OBDConnectView() } }
     }
+    /// 安吉星行程数据（原行程页整块移入设置）：状态+刷新+更新凭据
+    private var trailCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .foregroundColor(DT.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("安吉星行程数据").foregroundColor(.white).bold()
+                        Text(trailStatusText).font(.caption).foregroundColor(DT.textSub)
+                    }
+                    Spacer()
+                    if migration.migrating { ProgressView().tint(DT.accent) }
+                }
+                HStack(spacing: 12) {
+                    Button(migration.migrating ? "刷新中…" : "刷新行程") {
+                        Task { await refreshTrail() }
+                    }
+                    .font(.subheadline).bold().foregroundColor(.black)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(migration.migrating ? DT.textAux : DT.accent, in: Capsule())
+                    .disabled(migration.migrating)
+                    Button(TrailCredentials.load() == nil ? "填入凭据" : "更新凭据") {
+                        showTrailLogin = true
+                    }
+                    .font(.subheadline).foregroundColor(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(Color.white.opacity(0.10), in: Capsule())
+                }
+            }
+        }
+    }
+
+    private var trailStatusText: String {
+        if migration.migrating { return "刷新中，正在拉取安吉星行程…" }
+        if !trailStatus.isEmpty { return trailStatus }
+        if TrailCredentials.load() == nil { return "未填凭据，历史行程不可用（凭据只存本机 Keychain）" }
+        if lastSuccessAt > 0 {
+            return "上次更新 \(zhDate(Date(timeIntervalSince1970: lastSuccessAt)))"
+        }
+        return "凭据已填，可刷新历史行程"
+    }
+
+    @MainActor
+    private func refreshTrail() async {
+        guard !migration.migrating else { return }
+        guard TrailCredentials.load() != nil else {
+            trailStatus = "未填凭据，先填入安吉星凭据"
+            showTrailLogin = true
+            return
+        }
+        trailStatus = ""
+        await migration.migrateIfNeeded(force: true)
+        if let s = migration.statusText {
+            if s.contains("迁移完成") {
+                lastSuccessAt = Date().timeIntervalSince1970
+                trailStatus = "已更新 \(zhDate(Date()))"
+            } else {
+                trailStatus = "刷新失败：\(s)（已保留本地行程）"
+            }
+        }
+    }
+
     private func menuRow(_ title: String, _ sub: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             GlassCard(radius: 24) {
