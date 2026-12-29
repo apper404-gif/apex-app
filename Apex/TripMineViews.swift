@@ -701,7 +701,7 @@ struct MineView: View {
                     HStack {
                         Text("关于 APEX").foregroundColor(.white).bold()
                         Spacer()
-                        Text("v1.0.3").font(.caption).foregroundColor(DT.textSub)
+                        Text("v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "--")").font(.caption).foregroundColor(DT.textSub)
                     }
                 }
             }

@@ -23,9 +23,11 @@ jobs:
           APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
           echo "App: $APP"; test -n "$APP"
           mkdir -p Payload && cp -R "$APP" Payload/
-          zip -qr APEX-v1.0.3.ipa Payload
-          ls -lh APEX-v1.0.3.ipa
+          V=$(grep -o 'MARKETING_VERSION: "[^"]*"' project.yml | cut -d'"' -f2)
+          zip -qr "APEX-v$V.ipa" Payload
+          ls -lh "APEX-v$V.ipa"
+          echo "APEX_VERSION=$V" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: APEX-v1.0.3
-          path: APEX-v1.0.3.ipa
+          name: APEX-v${{ env.APEX_VERSION }}
+          path: APEX-v${{ env.APEX_VERSION }}.ipa
