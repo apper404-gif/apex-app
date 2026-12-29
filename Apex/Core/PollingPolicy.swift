@@ -66,7 +66,7 @@ enum PollingTask: String, CaseIterable {
         }
     }
 
-    /// 已知支持/已知来源时的请求超时上限。未知来源探测可在调用层放宽到 0.7 秒，
+    /// 已知支持/已知来源时的请求超时上限。未知来源探测可在调用层放宽到 0.65 秒，
     /// 但探测仍只占一个次要槽位或快槽位，不整批排队。
     var timeout: TimeInterval {
         switch tier {
@@ -75,7 +75,7 @@ enum PollingTask: String, CaseIterable {
         case .medium:
             return 0.6
         case .low, .probe:
-            return 0.7
+            return 0.65
         }
     }
 
@@ -130,7 +130,7 @@ enum PollingTask: String, CaseIterable {
 
 struct PollingScheduler {
     /// 下一快字段到期前 0.12 秒内不启动次要请求。
-    /// 次要请求最长 0.7 秒超时，因此它对挡位的额外延迟被限制在约 0.58 秒内，
+    /// 次要请求最长 0.65 秒超时，因此它对挡位的额外延迟被限制在约 0.53 秒内，
     /// 再加挡位自身 0.45 秒超时上限，仍以 1 秒为验收边界。
     static let fastProtectionWindow: TimeInterval = 0.12
     static let maxSecondaryPerRound = 1

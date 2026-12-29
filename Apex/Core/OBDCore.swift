@@ -1422,7 +1422,7 @@ final class OBDManager: NSObject, ObservableObject {
                 } else { self?.noteFieldInvalid("vehicle_speed") }
             }
         case .throttle:
-            send("0111", timeout: throttleSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("0111", timeout: throttleSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "11"), let v = b.first {
                     self.throttlePercent = Int((Double(v) * 100 / 255).rounded())
@@ -1437,7 +1437,7 @@ final class OBDManager: NSObject, ObservableObject {
         case .maf:
             enqueueMAFELM(recordFuel: false)
         case .engineLoad:
-            send("0104", timeout: engineLoadSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("0104", timeout: engineLoadSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "04"), let v = b.first {
                     self.engineLoadPercent = Int((Double(v) * 100 / 255).rounded())
@@ -1448,7 +1448,7 @@ final class OBDManager: NSObject, ObservableObject {
                 }
             }
         case .acceleratorPedalD:
-            send("0149", timeout: pedalDSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("0149", timeout: pedalDSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "49"), let v = b.first {
                     self.pedalDPercent = Int((Double(v) * 100 / 255).rounded())
@@ -1459,7 +1459,7 @@ final class OBDManager: NSObject, ObservableObject {
                 }
             }
         case .acceleratorPedalE:
-            send("014A", timeout: pedalESupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("014A", timeout: pedalESupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "4A"), let v = b.first {
                     self.pedalEPercent = Int((Double(v) * 100 / 255).rounded())
@@ -1478,7 +1478,7 @@ final class OBDManager: NSObject, ObservableObject {
                 if let b = Self.pidBytes(r, pid: "05"), let v = b.first { self?.coolantC = v - 40 }
             }
         case .oilTemperature:
-            send("015C", timeout: oilTempSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("015C", timeout: oilTempSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "5C"), let v = b.first {
                     self.oilTempC = v - 40; self.oilTempSupported = true; self.oilTempFailCount = 0
@@ -1488,7 +1488,7 @@ final class OBDManager: NSObject, ObservableObject {
                 }
             }
         case .transmissionTemperature:
-            send("221940", timeout: transTempSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("221940", timeout: transTempSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 let hex = r.uppercased().filter { $0.isHexDigit }
                 if let range = hex.range(of: "621940"),
@@ -1500,7 +1500,7 @@ final class OBDManager: NSObject, ObservableObject {
                 }
             }
         case .intakeTemperature:
-            send("010F", timeout: intakeTempSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("010F", timeout: intakeTempSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "0F"), let v = b.first {
                     self.intakeTempC = v - 40; self.intakeTempSupported = true; self.intakeTempFailCount = 0
@@ -1512,7 +1512,7 @@ final class OBDManager: NSObject, ObservableObject {
         case .intakePressure:
             let probing = !intakePressureProbeDone
             intakePressureProbeDone = true
-            send("010B", timeout: probing ? 0.7 : task.timeout) { [weak self] r in
+            send("010B", timeout: probing ? 0.65 : task.timeout) { [weak self] r in
                 guard let self else { return }
                 if probing { self.log("进气压力 PID 0B 探测原始响应：\(r.isEmpty ? "（空/超时）" : Self.printable(Data(r.utf8)))") }
                 if let b = Self.pidBytes(r, pid: "0B"), let v = b.first {
@@ -1523,7 +1523,7 @@ final class OBDManager: NSObject, ObservableObject {
                 }
             }
         case .ambientTemperature:
-            send("0146", timeout: ambientTempSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("0146", timeout: ambientTempSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "46"), let v = b.first {
                     self.ambientTempC = v - 40; self.ambientTempSupported = true; self.ambientTempFailCount = 0
@@ -1533,7 +1533,7 @@ final class OBDManager: NSObject, ObservableObject {
                 }
             }
         case .barometricPressure:
-            send("0133", timeout: baroSupported == true ? task.timeout : 0.7) { [weak self] r in
+            send("0133", timeout: baroSupported == true ? task.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "33"), let v = b.first {
                     self.baroKPa = v; self.baroSupported = true; self.baroFailCount = 0
@@ -1552,7 +1552,7 @@ final class OBDManager: NSObject, ObservableObject {
 
     private func enqueueFuelRateELM() {
         if fuelFlowSupported == true || (fuelFlowSupported == nil && !fuelProbeUseMAF) {
-            send("015E", timeout: fuelFlowSupported == true ? PollingTask.fuelRate.timeout : 0.7) { [weak self] r in
+            send("015E", timeout: fuelFlowSupported == true ? PollingTask.fuelRate.timeout : 0.65) { [weak self] r in
                 guard let self else { return }
                 if let b = Self.pidBytes(r, pid: "5E"), b.count >= 2 {
                     self.fuelFlowSupported = true; self.fuelFlowFailCount = 0
@@ -1572,7 +1572,7 @@ final class OBDManager: NSObject, ObservableObject {
     }
 
     private func enqueueMAFELM(recordFuel: Bool) {
-        send("0110", timeout: mafSupported == true ? PollingTask.maf.timeout : 0.7) { [weak self] r in
+        send("0110", timeout: mafSupported == true ? PollingTask.maf.timeout : 0.65) { [weak self] r in
             guard let self else { return }
             if let b = Self.pidBytes(r, pid: "10"), b.count >= 2 {
                 self.mafSupported = true; self.mafFailCount = 0
@@ -1652,7 +1652,7 @@ final class OBDManager: NSObject, ObservableObject {
         guard manualProbeIndex < 4 else { return }
         let pid = ["221999", "22199B", "22199C", "22199D"][manualProbeIndex]
         manualProbeIndex += 1
-        send(pid, timeout: 0.7) { [weak self] r in
+        send(pid, timeout: 0.65) { [weak self] r in
             self?.applyManualProbe(pid: pid, raw: r)
         }
     }
@@ -1857,7 +1857,7 @@ final class OBDManager: NSObject, ObservableObject {
         guard !freezeFrameProbeDone else { return }
         freezeFrameProbeDone = true
         diagAttempt("mode02")
-        send("020C00", timeout: 0.7) { [weak self] r in
+        send("020C00", timeout: 0.65) { [weak self] r in
             self?.log("冻结帧探测 020C00 原始响应：\(r.isEmpty ? "（空/超时）" : Self.printable(Data(r.utf8)))（帧结构未验证，不解析）")
             // 只探测：parsed=false、supported 保持未知，不冒充解析成功
             self?.diagResult("mode02", responded: !r.isEmpty, parsed: false,
@@ -2750,7 +2750,7 @@ extension OBDManager {
             }
         case .throttle:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x11,
-                           timeout: throttleSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: throttleSupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x11), let v = b.first {
                     self.throttlePercent = Int((Double(v) * 100 / 255).rounded())
@@ -2766,7 +2766,7 @@ extension OBDManager {
             enqueueMAFAD20(proto, recordFuel: false)
         case .engineLoad:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x04,
-                           timeout: engineLoadSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: engineLoadSupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x04), let v = b.first {
                     self.engineLoadPercent = Int((Double(v) * 100 / 255).rounded())
@@ -2778,7 +2778,7 @@ extension OBDManager {
             }
         case .acceleratorPedalD:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x49,
-                           timeout: pedalDSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: pedalDSupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x49), let v = b.first {
                     self.pedalDPercent = Int((Double(v) * 100 / 255).rounded())
@@ -2790,7 +2790,7 @@ extension OBDManager {
             }
         case .acceleratorPedalE:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x4A,
-                           timeout: pedalESupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: pedalESupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x4A), let v = b.first {
                     self.pedalEPercent = Int((Double(v) * 100 / 255).rounded())
@@ -2813,7 +2813,7 @@ extension OBDManager {
             }
         case .oilTemperature:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x5C,
-                           timeout: oilTempSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: oilTempSupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x5C), let v = b.first {
                     self.oilTempC = Int(v) - 40; self.oilTempSupported = true; self.oilTempFailCount = 0
@@ -2826,7 +2826,7 @@ extension OBDManager {
             ad20PollTransTemp(proto)
         case .intakeTemperature:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0F,
-                           timeout: intakeTempSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: intakeTempSupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x0F), let v = b.first {
                     self.intakeTempC = Int(v) - 40; self.intakeTempSupported = true; self.intakeTempFailCount = 0
@@ -2839,7 +2839,7 @@ extension OBDManager {
             let probing = !intakePressureProbeDone
             intakePressureProbeDone = true
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x0B,
-                           timeout: probing ? 0.7 : task.timeout) { [weak self] frame in
+                           timeout: probing ? 0.65 : task.timeout) { [weak self] frame in
                 guard let self else { return }
                 if probing { self.log("进气压力 PID 0B 探测原始帧：\(frame.map { Self.hex(Data($0)) } ?? "（无响应）")") }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x0B), let v = b.first {
@@ -2851,7 +2851,7 @@ extension OBDManager {
             }
         case .ambientTemperature:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x46,
-                           timeout: ambientTempSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: ambientTempSupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x46), let v = b.first {
                     self.ambientTempC = Int(v) - 40; self.ambientTempSupported = true; self.ambientTempFailCount = 0
@@ -2862,7 +2862,7 @@ extension OBDManager {
             }
         case .barometricPressure:
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x33,
-                           timeout: baroSupported == true ? task.timeout : 0.7) { [weak self] frame in
+                           timeout: baroSupported == true ? task.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x33), let v = b.first {
                     self.baroKPa = Int(v); self.baroSupported = true; self.baroFailCount = 0
@@ -2882,7 +2882,7 @@ extension OBDManager {
     private func enqueueFuelRateAD20(_ proto: AD20Protocol) {
         if fuelFlowSupported == true || (fuelFlowSupported == nil && !fuelProbeUseMAF) {
             ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x5E,
-                           timeout: fuelFlowSupported == true ? PollingTask.fuelRate.timeout : 0.7) { [weak self] frame in
+                           timeout: fuelFlowSupported == true ? PollingTask.fuelRate.timeout : 0.65) { [weak self] frame in
                 guard let self else { return }
                 if let frame, let b = Self.ad20PidBytes(frame, pid: 0x5E), b.count >= 2 {
                     self.fuelFlowSupported = true; self.fuelFlowFailCount = 0
@@ -2903,7 +2903,7 @@ extension OBDManager {
 
     private func enqueueMAFAD20(_ proto: AD20Protocol, recordFuel: Bool) {
         ad20EcuRequest(proto: proto, mode: 0x01, pid: 0x10,
-                       timeout: mafSupported == true ? PollingTask.maf.timeout : 0.7) { [weak self] frame in
+                       timeout: mafSupported == true ? PollingTask.maf.timeout : 0.65) { [weak self] frame in
             guard let self else { return }
             if let frame, let b = Self.ad20PidBytes(frame, pid: 0x10), b.count >= 2 {
                 self.mafSupported = true; self.mafFailCount = 0
@@ -2987,7 +2987,7 @@ extension OBDManager {
             let bp: UInt8 = [0x00, 0x20, 0x40, 0x60][bitmapProbeIndex]
             bitmapProbeIndex += 1
             if bitmapProbeIndex >= 4 { boostBitmapLogged = true }
-            ad20EcuRequest(proto: proto, mode: 0x01, pid: bp, timeout: 0.7) { [weak self] frame in
+            ad20EcuRequest(proto: proto, mode: 0x01, pid: bp, timeout: 0.65) { [weak self] frame in
                 self?.log("支持PID位图 01\(String(format: "%02X", bp)) 原始响应：\(frame.map { Self.hex(Data($0)) } ?? "（空/超时）")")
             }
             return
@@ -2997,7 +2997,7 @@ extension OBDManager {
         manualProbeIndex += 1
         let target: UInt8? = proto.kind == .canExt ? 0x18 : (proto.kind == .canStd ? 0xE2 : nil)
         ad20EcuRaw(proto: proto, body: [0x22, 0x19, lo], expect: [0x62, 0x19, lo],
-                   target: target, timeout: 0.7) { [weak self] frame in
+                   target: target, timeout: 0.65) { [weak self] frame in
             self?.applyManualProbe(pid: String(format: "2219%02X", lo),
                                    raw: frame.map { Self.hex(Data($0)) } ?? "")
         }
@@ -3008,7 +3008,7 @@ extension OBDManager {
         let variant = transTempVariant
         let target: UInt8? = variant == 0 ? nil : (proto.kind == .canExt ? 0x18 : 0xE2)
         ad20EcuRaw(proto: proto, body: [0x22, 0x19, 0x40], expect: [0x62, 0x19, 0x40],
-                   target: target, timeout: transTempSupported == true ? PollingTask.transmissionTemperature.timeout : 0.7) { [weak self] frame in
+                   target: target, timeout: transTempSupported == true ? PollingTask.transmissionTemperature.timeout : 0.65) { [weak self] frame in
             guard let self else { return }
             if let frame, let idx = Self.findSeq(frame, [0x62, 0x19, 0x40]), idx + 3 < frame.count {
                 let v = Int(frame[idx + 3]) - 40
@@ -3042,7 +3042,7 @@ extension OBDManager {
         freezeFrameProbeDone = true
         diagAttempt("mode02")
         ad20EcuRaw(proto: proto, body: [0x02, 0x0C, 0x00], expect: [0x42, 0x0C],
-                   target: nil, timeout: 0.7) { [weak self] frame in
+                   target: nil, timeout: 0.65) { [weak self] frame in
             self?.log("冻结帧探测 020C00 原始帧：\(frame.map { Self.hex(Data($0)) } ?? "（无响应）")（帧结构未验证，不解析）")
             self?.diagResult("mode02", responded: frame != nil, parsed: false,
                              error: "BLOCKED：冻结帧帧结构未真机验证，仅探测记录原始响应")
