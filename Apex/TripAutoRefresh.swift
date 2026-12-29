@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 /// 行程自动刷新（老大定）：发动机转速从 >0 变 0（熄火）后延迟约 60 秒
 /// 自动刷新安吉星行程一次，等安吉星把本趟行程上传完再拉。
@@ -35,6 +36,20 @@ final class TripAutoRefresh: ObservableObject {
             engineWasRunning = false // 一次熄火只触发一次
             pendingTask?.cancel()
             pendingTask = Task { [weak self] in
+                // 后台保活断言：熄火时 App 多在后台（CarPlay 意图唤醒连接），
+                // 申请后台时间把 60 秒等待 + 刷新跑完；系统仍可能回收，
+                // 回收后下次打开/下次熄火会再刷，不丢数据（行程在安吉星侧）。
+                var bgTask: UIBackgroundTaskIdentifier = .invalid
+                await MainActor.run {
+                    bgTask = UIApplication.shared.beginBackgroundTask(withName: "apex.trip-auto-refresh") {
+                        if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask); bgTask = .invalid }
+                    }
+                }
+                defer {
+                    if bgTask != .invalid {
+                        Task { @MainActor in UIApplication.shared.endBackgroundTask(bgTask) }
+                    }
+                }
                 try? await Task.sleep(nanoseconds: 60_000_000_000) // 等安吉星上传
                 guard !Task.isCancelled else { return }
                 await self?.refreshOnce()
