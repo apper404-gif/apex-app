@@ -24,3 +24,51 @@ workflows:
           ls -lh APEX-v$V.ipa
     artifacts:
       - APEX-v*.ipa
+  apex-ci-test:
+    name: APEX Debug + XCTest
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Record environment
+        script: |
+          set -o pipefail
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "branch: $(git branch --show-current)"
+            xcodebuild -version
+            echo "iphoneos SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "iphonesimulator SDK: $(xcrun --sdk iphonesimulator --show-sdk-version)"
+            echo "scheme: Apex"
+            echo "configuration: Debug"
+          } | tee ci-environment.log
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate project
+        script: xcodegen generate
+      - name: Debug Build
+        script: |
+          set -o pipefail
+          xcodebuild -project Apex.xcodeproj -scheme Apex \
+            -configuration Debug -sdk iphoneos \
+            -derivedDataPath build-debug \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build \
+            2>&1 | tee debug-build.log
+      - name: XCTest
+        script: |
+          set -o pipefail
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | grep -oE '[0-9A-Fa-f-]{36}')
+          echo "simulator UDID: $UDID" | tee -a ci-environment.log
+          test -n "$UDID"
+          xcodebuild test -project Apex.xcodeproj -scheme Apex \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath build-test \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee xctest.log
+    artifacts:
+      - ci-environment.log
+      - debug-build.log
+      - xctest.log
+      - TestResults.xcresult/**
