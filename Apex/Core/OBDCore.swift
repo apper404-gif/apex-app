@@ -173,6 +173,8 @@ final class OBDManager: NSObject, ObservableObject {
     private var writeCharOwnerID: UUID?
     private var notifyCharOwnerID: UUID?
     private var ad20WriteCharOwnerID: UUID?
+    /// 通知通道绑定的 Session（赋值特征时捕获，回调不得读当前 Session 冒充校验）
+    private var notifySessionID: UUID?
     private func syncMachine() {
         sessionState = machine.state
         vehicleDataState = machine.dataState
@@ -192,15 +194,18 @@ final class OBDManager: NSObject, ObservableObject {
         }
     }
     @discardableResult
-    private func transitionSession(to next: BLESessionState, peripheral: CBPeripheral? = nil) -> Bool {
+    private func transitionSession(to next: BLESessionState, peripheral: CBPeripheral? = nil,
+                                   sessionID: UUID? = nil) -> Bool {
+        // 同步回调入口捕获当前 Session；异步链必须传入创建时捕获的 sessionID
+        let captured = sessionID ?? machine.sessionID
         let ok = machine.transition(to: next, peripheralID: peripheral?.identifier,
-                                    sessionID: machine.sessionID)
+                                    sessionID: captured)
         if ok { syncMachine() }
         return ok
     }
     private func isCurrent(_ peripheral: CBPeripheral) -> Bool {
         machine.accepts(peripheralID: peripheral.identifier)
-            && self.peripheral?.identifier == peripheral.identifier
+            && self.peripheral === peripheral
     }
     var isBLEConnected: Bool { machine.state.isBLEConnected }
     var isSessionReady: Bool { machine.state.isSessionReady }
@@ -781,8 +786,11 @@ final class OBDManager: NSObject, ObservableObject {
         reconnectWork?.cancel(); reconnectWork = nil
         pendingAutoConnect = false
         cancelQueuedCommands()
-        if let old = peripheral, old.identifier != device.id {
+        if let old = peripheral {
+            // 同设备重连也先取消旧连接；旧断开回调由 stale 列表消费，不清新 Session
             central.cancelPeripheralConnection(old)
+            pollTimer?.invalidate(); pollTimer = nil
+            initDone = false; elmReady = false; probing = false
         }
         stopScan()
         peripheral = p
@@ -840,7 +848,10 @@ final class OBDManager: NSObject, ObservableObject {
             done("")
             return
         }
-        queue.append((cmd, timeout, sid, done))
+        queue.append((cmd, timeout, sid, { [weak self] r in
+            guard self?.machine.sessionID == sid else { return }
+            done(r)
+        }))
         pump()
     }
 
@@ -991,6 +1002,7 @@ final class OBDManager: NSObject, ObservableObject {
         notifyChar = pair.notify
         writeCharOwnerID = peripheral?.identifier
         notifyCharOwnerID = peripheral?.identifier
+        notifySessionID = machine.sessionID
         peripheral?.setNotifyValue(true, for: pair.notify)
         log("探测第 \(probeIndex + 1)/\(probePairs.count) 对：写 \(pair.write.uuid.uuidString) / 通知 \(pair.notify.uuid.uuidString)")
         let probeSession = machine.sessionID
@@ -1036,7 +1048,7 @@ final class OBDManager: NSObject, ObservableObject {
                     self.initDone = true
                     self.elmReady = true
                     self.pollFailCycles = 0
-                    self.transitionSession(to: .sessionReady)
+                    self.transitionSession(to: .sessionReady, sessionID: sid)
                     self.statusText = "设备就绪"; self.recoveryAttempts = 0; self.log("OBD初始化结束，会话就绪，轮询启动")
                     OpLogStore.log(.obd, "OBD 探测成功：ELM 实时读取中", result: "成功")
                     self.startPolling()
@@ -1060,6 +1072,7 @@ final class OBDManager: NSObject, ObservableObject {
     /// 防堆积：上一轮请求未回完（队列非空/当前命令未完成）时本拍直接跳过、不排队，
     /// 快命令超时 0.6 秒丢弃，实际间隔由设备响应速度决定、不会越积越慢。
     private func startPolling() {
+        guard let pollSession = machine.sessionID else { return }
         pollTimer?.invalidate()
         pollTick = 0
         pollStartedRounds = 0
@@ -1067,7 +1080,10 @@ final class OBDManager: NSObject, ObservableObject {
         if pollOnce(slowPhase: 0) { pollStartedRounds += 1 }
         // .common 模式：界面滚动/后台保活期间 Timer 不停（默认模式滚动就停拍）
         pollTimer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.machine.sessionID == pollSession else {
+                self?.pollTimer?.invalidate(); self?.pollTimer = nil
+                return
+            }
             self.checkEcuStale()
             self.pollTick += 1
             // 缺陷 D：慢轮询两相拆拍交替（每10拍一相）：相0核心慢参数，
@@ -1521,7 +1537,11 @@ final class OBDManager: NSObject, ObservableObject {
             self.log("Mode04 响应：\(r.isEmpty ? "（空/超时）" : Self.printable(Data(r.utf8)))")
             if hex.contains("44") {
                 self.dtcStatusText = "已清除，重新读取确认…"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.readDTCs() }
+                let dtcSession = machine.sessionID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.machine.sessionID == dtcSession else { return }
+                self.readDTCs()
+            }
             } else {
                 self.dtcStatusText = r.isEmpty ? "清除失败：无响应/超时" : "清除失败：响应异常"
             }
@@ -1899,7 +1919,11 @@ extension OBDManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        // 旧设备断开绝不清除新连接（R2.2）
+        // 同设备快速重连：旧 Session 迟到断开只消费一次，不清新 Session（R2.3）
+        if machine.consumeStaleDisconnect(peripheralID: peripheral.identifier) {
+            log("忽略旧 Session 迟到断开回调")
+            return
+        }
         guard isCurrent(peripheral) else { log("忽略旧设备断开回调"); return }
         notifyConnectionChange(false)
         // 断开时记录结束油量快照
@@ -2013,9 +2037,11 @@ extension OBDManager: CBPeripheralDelegate {
         let expectedUUID = ad20Mode
             ? "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
             : notifyChar?.uuid.uuidString.uppercased()
-        guard machine.canAcceptNotification(
-                peripheralID: peripheral.identifier, sessionID: machine.sessionID,
+        guard let capturedNotifySession = notifySessionID,
+              machine.canAcceptNotification(
+                peripheralID: peripheral.identifier, sessionID: capturedNotifySession,
                 characteristicMatchesExpected: expectedUUID != nil
+                    && characteristic === notifyChar
                     && characteristic.uuid.uuidString.uppercased() == expectedUUID) else {
             log("忽略非预期通知特征：\(characteristic.uuid.uuidString)")
             return
@@ -2165,7 +2191,10 @@ extension OBDManager {
             done(nil)
             return
         }
-        ad20Queue.append((payload, timeout, sid, match, done))
+        ad20Queue.append((payload, timeout, sid, match, { [weak self] r in
+            guard self?.machine.sessionID == sid else { return }
+            done(r)
+        }))
         ad20Pump()
     }
 
@@ -2403,6 +2432,7 @@ extension OBDManager {
         ad20WriteCharOwnerID = peripheral?.identifier
         writeCharOwnerID = peripheral?.identifier
         notifyCharOwnerID = peripheral?.identifier
+        notifySessionID = machine.sessionID
         peripheral?.setNotifyValue(true, for: chars.notify)
         ad20Seq = 0
         ad20RxState = 0; ad20RxEscape = false
@@ -2501,7 +2531,7 @@ extension OBDManager {
                         self.elmReady = true
                         self.pollFailCycles = 0
                         if let t = self.machine.probeToken { self.machine.endProbe(token: t) }
-                        self.transitionSession(to: .sessionReady)
+                        self.transitionSession(to: .sessionReady, sessionID: probeSession)
                         self.statusText = "设备就绪"; self.recoveryAttempts = 0; self.log("OBD初始化结束，会话就绪，轮询启动")
                         OpLogStore.log(.obd, "OBD 探测成功：AD20 \(proto.name)，实时读取中", result: "成功")
                         self.ad20EnablePeriod(proto)
@@ -2863,7 +2893,11 @@ extension OBDManager {
             }
             self.log("AD20 Mode04 清除成功，响应帧：\(Self.hex(Data(frame)))")
             self.dtcStatusText = "已清除，重新读取确认…"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.readDTCs() }
+            let dtcSession = machine.sessionID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.machine.sessionID == dtcSession else { return }
+                self.readDTCs()
+            }
         }
     }
 

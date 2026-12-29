@@ -70,6 +70,8 @@ struct BLESessionMachine {
     private(set) var lastDataAt: Date?
     private(set) var lastValidDataAt: Date?
     private(set) var manualDisconnect: Bool = false
+    /// 被新 Session 取代的旧外设：其迟到断开回调只消费一次，不清新 Session（R2.3）
+    private(set) var staleDisconnectPeripheralIDs: [UUID] = []
 
     static let maxProtocolSwitches = 3
     static let maxReconnectAttempts = 10
@@ -102,6 +104,9 @@ struct BLESessionMachine {
     /// 新连接（含切换设备）：旧 Session 立即失效。
     @discardableResult
     mutating func beginConnection(peripheralID: UUID) -> UUID {
+        if let old = self.peripheralID, sessionID != nil {
+            staleDisconnectPeripheralIDs.append(old)
+        }
         generation += 1
         let id = UUID()
         sessionID = id
@@ -124,6 +129,18 @@ struct BLESessionMachine {
         return id
     }
 
+    func isCurrentSession(_ id: UUID?) -> Bool {
+        guard let id else { return false }
+        return sessionID == id
+    }
+
+    /// 旧 Session 迟到断开回调：命中则消费并返回 true，调用方直接忽略。
+    mutating func consumeStaleDisconnect(peripheralID: UUID) -> Bool {
+        guard let idx = staleDisconnectPeripheralIDs.firstIndex(of: peripheralID) else { return false }
+        staleDisconnectPeripheralIDs.remove(at: idx)
+        return true
+    }
+
     func accepts(peripheralID: UUID, sessionID: UUID? = nil) -> Bool {
         guard self.peripheralID == peripheralID, self.sessionID != nil else { return false }
         if let sessionID { return self.sessionID == sessionID }
@@ -133,8 +150,10 @@ struct BLESessionMachine {
     mutating func transition(to next: BLESessionState,
                              peripheralID: UUID? = nil,
                              sessionID: UUID? = nil) -> Bool {
-        if let peripheralID, !accepts(peripheralID: peripheralID, sessionID: sessionID) {
-            return false
+        if let peripheralID {
+            guard let sessionID, accepts(peripheralID: peripheralID, sessionID: sessionID) else {
+                return false
+            }
         }
         if state == next { return true }
         guard Self.legal[state]?.contains(next) == true else { return false }
@@ -182,7 +201,7 @@ struct BLESessionMachine {
         }
     }
 
-    func canAcceptNotification(peripheralID: UUID, sessionID: UUID?,
+    func canAcceptNotification(peripheralID: UUID, sessionID: UUID,
                                characteristicMatchesExpected: Bool) -> Bool {
         characteristicMatchesExpected
             && accepts(peripheralID: peripheralID, sessionID: sessionID)
