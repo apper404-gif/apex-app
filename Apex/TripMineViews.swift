@@ -168,6 +168,21 @@ struct TrailLoginView: View {
     @State private var vin = ""
     @State private var busy = false
     @State private var message = ""
+    @State private var messageIsError = true
+    @State private var hasSavedToken = false
+
+    private var trimmedUsername: String { username.trimmingCharacters(in: .whitespaces) }
+    private var trimmedToken: String { permToken.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedVin: String { vin.trimmingCharacters(in: .whitespaces).uppercased() }
+    /// 缺哪项说哪项；已保存令牌不回显，留空视为用已保存令牌
+    private var missingHints: [String] {
+        var hints: [String] = []
+        if trimmedUsername.isEmpty { hints.append("账号没填") }
+        if trimmedToken.isEmpty && !hasSavedToken { hints.append("长期令牌没填") }
+        if trimmedVin.count != 17 { hints.append("VIN 须 17 位（当前 \(trimmedVin.count) 位）") }
+        return hints
+    }
+    private var canSave: Bool { missingHints.isEmpty && !busy }
 
     var body: some View {
         NavigationStack {
@@ -177,21 +192,40 @@ struct TrailLoginView: View {
                     GlassCard {
                         VStack(spacing: 14) {
                             field("账号", text: $username, secure: false)
-                            field("长期令牌", text: $permToken, secure: true)
+                            field(hasSavedToken ? "长期令牌（已保存不回显，留空用已保存）" : "长期令牌",
+                                  text: $permToken, secure: true)
                             field("车架号 VIN（17位）", text: $vin, secure: false)
-                            if !message.isEmpty {
-                                Text(message).font(.caption).foregroundColor(DT.warn)
+                            if !missingHints.isEmpty {
+                                Label(missingHints.joined(separator: "；"), systemImage: "exclamationmark.circle.fill")
+                                    .font(.caption).foregroundColor(DT.warn)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            Button(busy ? "验证中…" : "保存并验证") { Task { await save() } }
+                            if !message.isEmpty {
+                                Label(message, systemImage: messageIsError ? "xmark.circle.fill" : "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(messageIsError ? DT.error : DT.accent)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            Button { Task { await save() } } label: {
+                                HStack(spacing: 8) {
+                                    if busy { ProgressView().tint(.black) }
+                                    Text(busy ? "验证中…" : "保存并验证")
+                                }
                                 .font(.headline).foregroundColor(.black)
                                 .frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .background(busy ? DT.textAux : DT.accent, in: Capsule())
-                                .disabled(busy)
+                                .background(canSave ? DT.accent : DT.textAux, in: Capsule())
+                            }
+                            .disabled(!canSave)
+                            if !canSave && !busy {
+                                Text("补齐上面标出的问题后才能保存")
+                                    .font(.caption2).foregroundColor(DT.textAux)
+                            }
                             if TrailCredentials.load() != nil {
                                 Button("清除凭据") {
                                     TrailCredentials.clear()
                                     TrailHistoryClient.shared.reset()
+                                    hasSavedToken = false
+                                    messageIsError = false
                                     message = "凭据已清除"
                                 }
                                 .foregroundColor(DT.error)
@@ -211,7 +245,8 @@ struct TrailLoginView: View {
             .onAppear {
                 if let c = TrailCredentials.load() {
                     username = c.username; vin = c.vin
-                    // 令牌不回显，避免截图泄露
+                    hasSavedToken = !c.permToken.isEmpty
+                    // 令牌不回显，避免截图泄露；留空保存时用已保存令牌
                 }
             }
         }
@@ -233,24 +268,28 @@ struct TrailLoginView: View {
     }
     @MainActor
     private func save() async {
-        let cred = TrailCredentials(
-            username: username.trimmingCharacters(in: .whitespaces),
-            permToken: permToken.trimmingCharacters(in: .whitespacesAndNewlines),
-            vin: vin.trimmingCharacters(in: .whitespaces).uppercased())
-        guard !cred.username.isEmpty, !cred.permToken.isEmpty, cred.vin.count == 17 else {
-            message = "账号、令牌必填，VIN 须 17 位"
+        guard missingHints.isEmpty else {
+            messageIsError = true
+            message = missingHints.joined(separator: "；")
             return
         }
+        let token = trimmedToken.isEmpty ? (TrailCredentials.load()?.permToken ?? "") : trimmedToken
+        let cred = TrailCredentials(username: trimmedUsername, permToken: token, vin: trimmedVin)
         busy = true
+        message = ""
         defer { busy = false }
         do {
             try await TrailHistoryClient.shared.validate(cred: cred)
             cred.save()
-            message = ""
+            hasSavedToken = true
+            messageIsError = false
+            message = "验证成功，凭据已保存到本机 Keychain"
             onDone()
+            try? await Task.sleep(nanoseconds: 900_000_000)
             dismiss()
         } catch {
-            message = "验证失败：\((error as? LocalizedError)?.errorDescription ?? "网络异常")"
+            messageIsError = true
+            message = "验证失败：\((error as? LocalizedError)?.errorDescription ?? "网络异常")，凭据未保存"
         }
     }
 }
