@@ -66,6 +66,24 @@ final class OrbitProtocolTests: XCTestCase {
         wait(for: [exp], timeout: 3)
         XCTAssertFalse(gotAck)
     }
+    func testCRC16KnownVector() {
+        // CRC-16/CCITT-FALSE: "123456789" -> 0x29B1
+        XCTAssertEqual(OrbitPacket.crc16(Data("123456789".utf8)), 0x29B1)
+        XCTAssertEqual(OrbitPacket.crc16(Data()), 0xFFFF)
+    }
+    func testShowParametersValidation() {
+        var cfg = OrbitConfig()
+        cfg.showParameters = []
+        XCTAssertEqual(cfg.validate(), .invalidParameter)
+        cfg.showParameters = ["转速", "转速"]
+        XCTAssertEqual(cfg.validate(), .invalidParameter)
+        cfg.showParameters = ["不存在的参数"]
+        XCTAssertEqual(cfg.validate(), .invalidParameter)
+        cfg.showParameters = OrbitParameterCatalog.all
+        XCTAssertEqual(cfg.validate(), .invalidParameter) // 超过 6 个
+        cfg.showParameters = ["挡位", "转速", "车速"]
+        XCTAssertEqual(cfg.validate(), .ok)
+    }
     func testMockErrorVersionFails() {
         let mock = OrbitMockPeripheral()
         mock.scenario = .errorVersion

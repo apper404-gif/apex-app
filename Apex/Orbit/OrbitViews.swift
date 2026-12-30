@@ -166,6 +166,7 @@ struct OrbitConnectView: View {
 struct OrbitDisplaySettingsView: View {
     @ObservedObject private var store = OrbitStore.shared
     @State private var draft = OrbitConfig()
+    @State private var showParamEditor = false
     var body: some View {
         OrbitSubPage(title: "圆屏显示设置") {
             GlassCard(radius: 24) {
@@ -178,14 +179,25 @@ struct OrbitDisplaySettingsView: View {
                                                        set: { draft.brightness = Int($0) }), range: 10...100, unit: "%")
                     sliderRow("自动息屏", value: Binding(get: { Double(draft.autoSleepSeconds) },
                                                        set: { draft.autoSleepSeconds = Int($0) }), range: 0...600, unit: "秒")
-                    Text("显示参数：\(draft.showParameters.joined(separator: " / "))")
-                        .font(.caption).foregroundColor(DT.textSub)
+                    HStack {
+                        Text("显示参数：\(draft.showParameters.joined(separator: " / "))")
+                            .font(.caption).foregroundColor(DT.textSub)
+                        Spacer()
+                        Button("编辑") { showParamEditor = true }
+                            .font(.caption).bold().foregroundColor(DT.accent)
+                    }
                 }
             }
             themePreview
             syncButton
         }
         .onAppear { draft = store.config }
+        .sheet(isPresented: $showParamEditor) {
+            OrbitParameterEditorView(initial: draft.showParameters) { selected in
+                draft.showParameters = selected
+                store.writeConfig(draft) // 保存即同步，等 ACK；失败由 Store 回滚并提示
+            }
+        }
     }
     private var themePreview: some View {
         GlassCard(radius: 24) {
@@ -353,5 +365,115 @@ struct OrbitFirmwareView: View {
                 .frame(maxWidth: .infinity).padding(.vertical, 14)
                 .background(DT.accent, in: Capsule()).buttonStyle(PressScaleStyle())
         }
+    }
+}
+
+// MARK: 显示参数多选编辑（选择/排序/保存取消/校验/ACK/失败处理）
+struct OrbitParameterEditorView: View {
+    @ObservedObject private var store = OrbitStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: [String]
+    let onSave: ([String]) -> Void
+
+    init(initial: [String], onSave: @escaping ([String]) -> Void) {
+        _selected = State(initialValue: initial)
+        self.onSave = onSave
+    }
+
+    private var validationText: String? {
+        if selected.isEmpty { return "至少选择 1 个参数" }
+        if selected.count > 6 { return "最多选择 6 个参数" }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: DT.cardSpacing) {
+                    PageHeader(title: "显示参数", subtitle: "多选与排序 · 保存后同步到 ORBIT")
+                    GlassCard(radius: 24) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("已选顺序（圆屏按此顺序显示）").foregroundColor(.white).bold()
+                            if selected.isEmpty {
+                                Text("未选择").font(.caption).foregroundColor(DT.error)
+                            }
+                            ForEach(Array(selected.enumerated()), id: \.element) { idx, name in
+                                HStack {
+                                    Text("\(idx + 1). \(name)").foregroundColor(.white)
+                                    Spacer()
+                                    Button { move(idx, -1) } label: {
+                                        Image(systemName: "chevron.up").foregroundColor(DT.accent)
+                                    }.disabled(idx == 0)
+                                    Button { move(idx, 1) } label: {
+                                        Image(systemName: "chevron.down").foregroundColor(DT.accent)
+                                    }.disabled(idx == selected.count - 1)
+                                    Button { selected.remove(at: idx) } label: {
+                                        Image(systemName: "minus.circle.fill").foregroundColor(DT.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GlassCard(radius: 24) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("可选参数").foregroundColor(.white).bold()
+                            ForEach(OrbitParameterCatalog.all, id: \.self) { name in
+                                Button {
+                                    if let i = selected.firstIndex(of: name) {
+                                        selected.remove(at: i)
+                                    } else if selected.count < 6 {
+                                        selected.append(name)
+                                    }
+                                } label: {
+                                    HStack {
+                                        Image(systemName: selected.contains(name)
+                                              ? "checkmark.circle.fill" : "circle")
+                                            .foregroundColor(selected.contains(name) ? DT.accent : DT.textAux)
+                                        Text(name).foregroundColor(.white)
+                                        Spacer()
+                                    }
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    if let v = validationText {
+                        Text(v).font(.caption).bold().foregroundColor(DT.error)
+                    }
+                    Text("同步状态：\(store.syncState.rawValue)")
+                        .font(.caption).foregroundColor(DT.textSub)
+                    if store.syncState == .failed || store.syncState == .timeout {
+                        Text(store.failureReason ?? "同步失败，配置已回滚，可修改后重试保存")
+                            .font(.caption).foregroundColor(DT.error)
+                    }
+                    HStack(spacing: 12) {
+                        Button("取消") { dismiss() }
+                            .font(.subheadline).foregroundColor(.white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 14)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                        Button("保存并同步") {
+                            guard validationText == nil else { return }
+                            onSave(selected)
+                        }
+                        .font(.subheadline).bold().foregroundColor(.black)
+                        .frame(maxWidth: .infinity).padding(.vertical, 14)
+                        .background(validationText == nil ? DT.accent : DT.textAux, in: Capsule())
+                        .disabled(validationText != nil)
+                    }
+                    if store.syncState == .synced {
+                        Button("完成") { dismiss() }
+                            .font(.subheadline).bold().foregroundColor(DT.accent)
+                            .frame(maxWidth: .infinity)
+                    }
+                }.padding(DT.pagePadding)
+            }
+            .background(ApexBackground())
+            .navigationBarHidden(true)
+        }
+    }
+
+    private func move(_ idx: Int, _ delta: Int) {
+        let target = idx + delta
+        guard selected.indices.contains(idx), selected.indices.contains(target) else { return }
+        selected.swapAt(idx, target)
     }
 }

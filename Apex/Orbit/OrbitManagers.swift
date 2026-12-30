@@ -20,8 +20,19 @@ final class OrbitStore: ObservableObject {
     @Published var logLines: [String] = []
 
     private var transport: OrbitTransport?
+    private var transportGeneration = 0 // 切换 Mock/真实后旧传输回调失效
     private var seq: UInt16 = 0
     private var pendingAck: (seq: UInt16, timeout: DispatchWorkItem)?
+    private var pendingReadSeq: UInt16?
+    private var pendingWriteConfig: OrbitConfig?
+    /// 最近一次设备确认的配置（同步失败回滚基准）
+    private(set) var lastSyncedConfig = OrbitConfig()
+
+    private func nextSeq() -> UInt16 {
+        seq &+= 1
+        if seq == 0 { seq = 1 } // 0 保留给设备主动上报，避免回绕撞号
+        return seq
+    }
 
     var isMockActive: Bool { useMock }
 
@@ -32,10 +43,10 @@ final class OrbitStore: ObservableObject {
         return ble
     }
 
-    private func wire(_ t: OrbitTransport) {
+    private func wire(_ t: OrbitTransport, generation: Int) {
         t.onState = { [weak self] s in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.transportGeneration == generation else { return }
                 self.state = s
                 self.log("状态 → \(s.rawValue)")
                 if s == .connected {
@@ -45,23 +56,56 @@ final class OrbitStore: ObservableObject {
                 if s == .offline || s == .failed {
                     self.status = OrbitStatus(isMock: self.useMock)
                     self.connectedDevice = nil
+                    self.pendingAck?.timeout.cancel(); self.pendingAck = nil
+                    self.pendingReadSeq = nil
+                }
+                if s == .reconnecting {
+                    // 断连期间旧状态不得冒充实时
+                    self.status = OrbitStatus(isMock: self.useMock)
+                    self.telemetry.dataReceiving = false
+                    self.telemetry.lastDisconnectAt = Date()
+                    self.telemetry.disconnectLog.append("断连 \(Date())")
+                    if self.telemetry.disconnectLog.count > 50 {
+                        self.telemetry.disconnectLog.removeFirst(self.telemetry.disconnectLog.count - 50)
+                    }
+                    self.pendingAck?.timeout.cancel(); self.pendingAck = nil
+                    self.pendingReadSeq = nil
                 }
             }
         }
-        t.onDevices = { [weak self] list in Task { @MainActor in self?.devices = list } }
+        t.onDevices = { [weak self] list in
+            Task { @MainActor in
+                guard let self, self.transportGeneration == generation else { return }
+                self.devices = list
+            }
+        }
         t.onFailure = { [weak self] msg in
-            Task { @MainActor in self?.failureReason = msg; self?.log("失败：\(msg)") }
+            Task { @MainActor in
+                guard let self, self.transportGeneration == generation else { return }
+                self.failureReason = msg; self.log("失败：\(msg)")
+            }
         }
         t.onPacket = { [weak self] packet in
-            Task { @MainActor in self?.handle(packet) }
+            Task { @MainActor in
+                guard let self, self.transportGeneration == generation else { return }
+                self.handle(packet)
+            }
         }
     }
 
     func startScan() {
         failureReason = nil
+        // 切换传输前先断旧连接并摘回调，Mock/真实不串话
+        transportGeneration += 1
+        if let old = transport {
+            old.onState = nil; old.onPacket = nil; old.onDevices = nil; old.onFailure = nil
+            old.disconnect()
+        }
+        devices = []; connectedDevice = nil
+        status = OrbitStatus(isMock: useMock)
         let t = makeTransport()
         transport = t
-        wire(t)
+        wire(t, generation: transportGeneration)
         t.startScan()
     }
 
@@ -85,9 +129,15 @@ final class OrbitStore: ObservableObject {
             failureReason = "参数校验失败，未发送"
             return
         }
-        seq &+= 1
-        let mySeq = seq
+        guard state == .connected, transport != nil else {
+            syncState = .failed
+            failureReason = "未连接，配置未发送（不排队冒充已同步）"
+            return
+        }
+        pendingAck?.timeout.cancel() // 新写入取代旧等待，旧超时失效
+        let mySeq = nextSeq()
         syncState = .syncing
+        pendingWriteConfig = cfg
         transport?.send(OrbitPacket(type: .configWrite, seq: mySeq, payload: cfg.encoded()))
         let timeout = DispatchWorkItem { [weak self] in
             Task { @MainActor in
@@ -102,8 +152,9 @@ final class OrbitStore: ObservableObject {
     }
 
     func readDeviceConfig() {
-        seq &+= 1
-        transport?.send(OrbitPacket(type: .configRead, seq: seq))
+        let s = nextSeq()
+        pendingReadSeq = s
+        transport?.send(OrbitPacket(type: .configRead, seq: s))
     }
 
     private func handle(_ packet: OrbitPacket) {
@@ -111,17 +162,36 @@ final class OrbitStore: ObservableObject {
         case .configAck:
             guard let first = packet.payload.first else { return }
             let code = OrbitErrorCode(rawValue: first) ?? .unknown
-            if pendingAck?.seq == packet.seq {
+            let isWriteAck = pendingAck?.seq == packet.seq
+            let isReadAck = pendingReadSeq == packet.seq
+            guard isWriteAck || isReadAck else {
+                log("忽略迟到/重复 ACK seq=\(packet.seq)")
+                return
+            }
+            if isWriteAck {
                 pendingAck?.timeout.cancel()
                 pendingAck = nil
                 syncState = code == .ok ? .synced : .failed
-                if code != .ok { failureReason = "设备拒绝配置：\(code)" }
+                if code == .ok, let written = pendingWriteConfig {
+                    config = written
+                    lastSyncedConfig = written
+                    status.lastSyncAt = Date()
+                }
+                pendingWriteConfig = nil
+                if code != .ok {
+                    failureReason = "设备拒绝配置：\(code)，已回滚到上次同步配置"
+                    config = lastSyncedConfig
+                }
             }
-            if packet.payload.count > 1,
-               let cfg = OrbitConfig.decoded(Data(packet.payload.dropFirst())) {
-                config = cfg
-                status.lastSyncAt = Date()
-                log("已读取设备实际配置")
+            if isReadAck {
+                pendingReadSeq = nil
+                if code == .ok, packet.payload.count > 1,
+                   let cfg = OrbitConfig.decoded(Data(packet.payload.dropFirst())) {
+                    config = cfg
+                    lastSyncedConfig = cfg
+                    status.lastSyncAt = Date()
+                    log("已读取设备实际配置")
+                }
             }
         case .status:
             let b = [UInt8](packet.payload)

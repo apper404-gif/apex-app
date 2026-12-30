@@ -25,6 +25,7 @@ final class OrbitMockPeripheral: OrbitTransport {
     var scenario: Scenario = .normal
     private(set) var deviceConfig = OrbitConfig()
     private var connected = false
+    private var generation = 0 // 断开后迟到回调失效，防旧会话污染
 
     func startScan() {
         onState?(.scanning)
@@ -37,9 +38,11 @@ final class OrbitMockPeripheral: OrbitTransport {
     }
     func stopScan() {}
     func connect(_ device: OrbitDevice) {
+        generation += 1
+        let gen = generation
         onState?(.connecting)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self else { return }
+            guard let self, self.generation == gen else { return }
             if self.scenario == .errorVersion {
                 self.onFailure?("协议版本不匹配（模拟）")
                 self.onState?(.failed)
@@ -50,24 +53,27 @@ final class OrbitMockPeripheral: OrbitTransport {
             self.pushStatus()
             if self.scenario == .dropConnection {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                    self?.connected = false
-                    self?.onState?(.reconnecting)
+                    guard let self, self.generation == gen else { return }
+                    self.connected = false
+                    self.onState?(.reconnecting)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                        self?.connected = true
-                        self?.onState?(.connected)
-                        self?.pushStatus()
+                        guard let self, self.generation == gen else { return }
+                        self.connected = true
+                        self.onState?(.connected)
+                        self.pushStatus()
                     }
                 }
             }
         }
     }
-    func disconnect() { connected = false; onState?(.offline) }
+    func disconnect() { generation += 1; connected = false; onState?(.offline) }
 
     func send(_ packet: OrbitPacket) {
         guard connected else { return }
         if scenario == .timeout { return } // 不回 ACK，触发上层超时
+        let gen = generation
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
+            guard let self, self.generation == gen, self.connected else { return }
             switch packet.type {
             case .configWrite:
                 if let cfg = OrbitConfig.decoded(packet.payload) {
@@ -105,6 +111,9 @@ final class OrbitBLEManager: NSObject, OrbitTransport {
     private var discovered: [UUID: (CBPeripheral, Int)] = [:]
     private var connectTimeout: DispatchWorkItem?
     var autoReconnect = true
+    private var manualDisconnect = false
+    /// 状态恢复标识预留（启用需 App 入口配合，见 docs/08，未擅改公共入口）
+    static let restoreIdentifier = "com.afu.apex.orbit-central"
     private(set) var lastConnectedAt: Date?
 
     override init() {
@@ -124,6 +133,8 @@ final class OrbitBLEManager: NSObject, OrbitTransport {
         guard let entry = discovered.first(where: { $0.key.uuidString == device.id }) else {
             onFailure?("设备不在扫描结果中"); onState?(.failed); return
         }
+        manualDisconnect = false
+        central.stopScan()
         onState?(.connecting)
         peripheral = entry.value.0
         peripheral?.delegate = self
@@ -138,8 +149,10 @@ final class OrbitBLEManager: NSObject, OrbitTransport {
     }
 
     func disconnect() {
-        autoReconnect = false
+        manualDisconnect = true
+        connectTimeout?.cancel(); connectTimeout = nil
         if let p = peripheral { central.cancelPeripheralConnection(p) }
+        peripheral = nil; characteristics = [:]
         onState?(.offline)
     }
 
@@ -165,17 +178,22 @@ extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         onDevices?(list)
     }
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        connectTimeout?.cancel()
+        guard peripheral === self.peripheral else { return } // 旧会话回调不污染
+        connectTimeout?.cancel(); connectTimeout = nil
         onState?(.verifying)
         peripheral.discoverServices([OrbitGATTProfile.service])
     }
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        connectTimeout?.cancel(); connectTimeout = nil
         onFailure?(error?.localizedDescription ?? "连接失败")
         onState?(.failed)
     }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        connectTimeout?.cancel(); connectTimeout = nil
         characteristics = [:]
-        if autoReconnect {
+        if autoReconnect && !manualDisconnect {
             onState?(.reconnecting)
             central.connect(peripheral) // pending connect，等设备回来
         } else {
@@ -183,6 +201,7 @@ extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard peripheral === self.peripheral else { return }
         guard let svc = peripheral.services?.first(where: { $0.uuid == OrbitGATTProfile.service }) else {
             onFailure?("未找到 ORBIT 服务，身份验证失败")
             onState?(.failed)
@@ -192,6 +211,7 @@ extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         peripheral.discoverCharacteristics(OrbitGATTProfile.allCharacteristics, for: svc)
     }
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         for ch in service.characteristics ?? [] {
             characteristics[ch.uuid] = ch
             if ch.properties.contains(.notify) { peripheral.setNotifyValue(true, for: ch) }
@@ -205,10 +225,18 @@ extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        if let error { onFailure?("特征读取失败：\(error.localizedDescription)"); return }
         guard let data = characteristic.value else { return }
         switch OrbitPacket.decode(data) {
         case .success(let packet):
             if characteristic.uuid == OrbitGATTProfile.deviceInfo {
+                guard packet.type == .deviceInfo else {
+                    onFailure?("Device Information 类型不符，身份验证失败")
+                    onState?(.failed)
+                    central.cancelPeripheralConnection(peripheral)
+                    return
+                }
                 lastConnectedAt = Date()
                 onState?(.connected)
             }
@@ -216,5 +244,12 @@ extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         case .failure(let code):
             onFailure?("数据包校验失败：\(code)")
         }
+    }
+}
+
+extension OrbitBLEManager {
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        if let error { onFailure?("写入失败：\(error.localizedDescription)") }
     }
 }

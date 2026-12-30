@@ -50,12 +50,20 @@ struct OrbitConfig: Equatable, Codable {
         guard autoSleepSeconds == 0 || (15...600).contains(autoSleepSeconds) else { return .invalidParameter }
         guard (2000...8000).contains(shiftRPMThreshold) else { return .invalidParameter }
         guard (0...100).contains(soundVolume) else { return .invalidParameter }
-        guard !showParameters.isEmpty else { return .invalidParameter }
+        guard !showParameters.isEmpty, showParameters.count <= 6 else { return .invalidParameter }
+        guard Set(showParameters).count == showParameters.count else { return .invalidParameter }
+        guard showParameters.allSatisfy({ OrbitParameterCatalog.all.contains($0) }) else { return .invalidParameter }
         return .ok
     }
 
     func encoded() -> Data { (try? JSONEncoder().encode(self)) ?? Data() }
     static func decoded(_ d: Data) -> OrbitConfig? { try? JSONDecoder().decode(OrbitConfig.self, from: d) }
+}
+
+/// 圆屏可显示参数目录（多选编辑与配置校验共用单一来源）
+enum OrbitParameterCatalog {
+    static let all = ["转速", "车速", "挡位", "油温", "水温", "变速箱温",
+                      "节气门", "负荷", "踏板", "空气流量", "电压", "油量"]
 }
 
 struct OrbitStatus: Equatable {
