@@ -4,6 +4,7 @@ import SwiftUI
 struct PerformanceView: View {
     @ObservedObject private var obd = TelemetryStore.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     private enum Phase: String { case idle, armed, running, finished, invalid }
     private struct Run: Codable, Identifiable {
@@ -68,7 +69,26 @@ struct PerformanceView: View {
             .navigationBarHidden(true)
             .onAppear { loadHistory(); noteSpeed() }
             .onChange(of: obd.speedKmh) { _, _ in noteSpeed() }
-            .onReceive(Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()) { tick = $0 }
+            .onChange(of: obd.isDataValid) { _, valid in
+                if !valid, phase == .armed || phase == .running {
+                    phase = .invalid
+                    message = "OBD 数据中断，本次测速无效。重新连接后停车再测。"
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase != .active, phase == .armed || phase == .running {
+                    phase = .invalid
+                    message = "App 进入后台，本次测速无效。回前台停车后重新准备。"
+                }
+            }
+            .onReceive(Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()) { now in
+                tick = now
+                // 准备等待期间持续刷新静止基线样本：起步插值只能用起步前
+                // 最近一个静止样本，绝不能把等待时间算进成绩（R3.0 P0-2）。
+                if phase == .armed, let speed, speed <= 1 {
+                    samples = [Sample(date: now, speed: speed)]
+                }
+            }
         }
     }
 
