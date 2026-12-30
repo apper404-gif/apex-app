@@ -92,4 +92,47 @@ final class OrbitProtocolTests: XCTestCase {
         mock.connect(OrbitDevice(id: "mock-orbit-1", name: "mock", isMock: true))
         wait(for: [exp], timeout: 3)
     }
+
+    // MARK: 第三轮蓝牙状态恢复（Mock 模拟）
+    func testMockPoweredOffClearsAndPoweredOnRescans() {
+        let mock = OrbitMockPeripheral()
+        var states: [OrbitConnectionState] = []
+        mock.onState = { states.append($0) }
+        mock.startScan()
+        mock.simulateBluetoothState(.poweredOff)
+        XCTAssertEqual(states.last, .offline)
+        mock.simulateBluetoothState(.poweredOn)
+        XCTAssertEqual(states.last, .scanning) // 恢复扫描
+    }
+    func testMockManualDisconnectBlocksAutoRescan() {
+        let mock = OrbitMockPeripheral()
+        var states: [OrbitConnectionState] = []
+        mock.onState = { states.append($0) }
+        mock.startScan()
+        mock.disconnect()
+        mock.simulateBluetoothState(.poweredOff)
+        mock.simulateBluetoothState(.poweredOn)
+        XCTAssertNotEqual(states.last, .scanning) // 主动断开后不自动续扫
+    }
+    func testMockUnauthorizedAndUnsupportedFailWithMessage() {
+        let mock = OrbitMockPeripheral()
+        var failures: [String] = []
+        var lastState: OrbitConnectionState?
+        mock.onFailure = { failures.append($0) }
+        mock.onState = { lastState = $0 }
+        mock.simulateBluetoothState(.unauthorized)
+        XCTAssertEqual(lastState, .failed)
+        XCTAssertTrue(failures.last?.contains("权限") ?? false)
+        mock.simulateBluetoothState(.unsupported)
+        XCTAssertEqual(lastState, .failed)
+        XCTAssertTrue(failures.last?.contains("不支持") ?? false)
+    }
+    func testMockUnknownNeverReportsConnected() {
+        let mock = OrbitMockPeripheral()
+        var states: [OrbitConnectionState] = []
+        mock.onState = { states.append($0) }
+        mock.simulateBluetoothState(.unknown)
+        XCTAssertEqual(states.last, .offline)
+        XCTAssertFalse(states.contains(.connected))
+    }
 }

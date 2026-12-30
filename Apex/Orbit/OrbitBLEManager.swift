@@ -28,6 +28,7 @@ final class OrbitMockPeripheral: OrbitTransport {
     private var generation = 0 // 断开后迟到回调失效，防旧会话污染
 
     func startScan() {
+        wantScan = true
         onState?(.scanning)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.onDevices?([OrbitDevice(id: "mock-orbit-1", name: "APEX ORBIT（模拟）",
@@ -38,6 +39,7 @@ final class OrbitMockPeripheral: OrbitTransport {
     }
     func stopScan() {}
     func connect(_ device: OrbitDevice) {
+        manualDisconnect = false
         generation += 1
         let gen = generation
         onState?(.connecting)
@@ -66,7 +68,32 @@ final class OrbitMockPeripheral: OrbitTransport {
             }
         }
     }
-    func disconnect() { generation += 1; connected = false; onState?(.offline) }
+    func disconnect() { manualDisconnect = true; wantScan = false; generation += 1; connected = false; onState?(.offline) }
+
+    /// 蓝牙状态模拟（第三轮恢复测试）：与真实管理器相同语义
+    enum BluetoothState { case poweredOn, poweredOff, unauthorized, unsupported, resetting, unknown }
+    private var wantScan = false
+    private var manualDisconnect = false
+    func simulateBluetoothState(_ state: BluetoothState) {
+        switch state {
+        case .poweredOn:
+            if wantScan, !manualDisconnect, !connected { startScan() }
+        case .poweredOff, .resetting:
+            generation += 1; connected = false
+            onFailure?(state == .poweredOff ? "蓝牙已关闭，请在系统设置中开启蓝牙" : "蓝牙正在重置，等待恢复")
+            onState?(.offline)
+        case .unauthorized:
+            generation += 1; connected = false
+            onFailure?("蓝牙权限未授权，请在系统设置中允许 APEX 使用蓝牙")
+            onState?(.failed)
+        case .unsupported:
+            generation += 1; connected = false
+            onFailure?("此设备不支持蓝牙 LE")
+            onState?(.failed)
+        case .unknown:
+            onState?(.offline)
+        }
+    }
 
     func send(_ packet: OrbitPacket) {
         guard connected else { return }
@@ -112,6 +139,9 @@ final class OrbitBLEManager: NSObject, OrbitTransport {
     private var connectTimeout: DispatchWorkItem?
     var autoReconnect = true
     private var manualDisconnect = false
+    private var wantScan = false      // 用户进入 ORBIT 页请求扫描，蓝牙恢复后自动续扫
+    private var isScanning = false    // 防重复扫描任务
+    private var isConnectingOrConnected = false // 防重复创建连接
     /// 状态恢复标识预留（启用需 App 入口配合，见 docs/08，未擅改公共入口）
     static let restoreIdentifier = "com.afu.apex.orbit-central"
     private(set) var lastConnectedAt: Date?
@@ -122,18 +152,70 @@ final class OrbitBLEManager: NSObject, OrbitTransport {
     }
 
     func startScan() {
-        guard central.state == .poweredOn else { onFailure?("蓝牙未开启"); return }
+        wantScan = true
+        guard central.state == .poweredOn else {
+            // 蓝牙未就绪：保留 wantScan，poweredOn 时自动恢复扫描
+            onFailure?(Self.stateMessage(central.state))
+            onState?(.offline)
+            return
+        }
+        guard !isScanning, !isConnectingOrConnected else { return } // 防重复扫描/连接中扫描
+        isScanning = true
         onState?(.scanning)
         // 身份靠服务 UUID 识别，不只凭广播名称
         central.scanForPeripherals(withServices: [OrbitGATTProfile.service])
     }
-    func stopScan() { central.stopScan() }
+    func stopScan() { wantScan = false; isScanning = false; central.stopScan() }
+
+    static func stateMessage(_ state: CBManagerState) -> String {
+        switch state {
+        case .poweredOff: return "蓝牙已关闭，请在系统设置中开启蓝牙"
+        case .unauthorized: return "蓝牙权限未授权，请在系统设置中允许 APEX 使用蓝牙"
+        case .unsupported: return "此设备不支持蓝牙 LE"
+        case .resetting: return "蓝牙正在重置，等待恢复"
+        case .unknown: return "蓝牙状态未知，等待系统确认"
+        case .poweredOn: return "蓝牙已开启"
+        @unknown default: return "蓝牙状态未知，等待系统确认"
+        }
+    }
+
+    /// 蓝牙状态变化统一处理（第三轮恢复机制）
+    private func handleCentralState(_ state: CBManagerState) {
+        switch state {
+        case .poweredOn:
+            // 恢复扫描：用户此前请求过扫描、未主动断开、当前无连接时才续扫
+            if wantScan, !manualDisconnect, !isConnectingOrConnected { startScan() }
+        case .poweredOff, .resetting:
+            // 清理无效/临时连接状态，等待恢复；保留 wantScan 以便 poweredOn 续扫
+            connectTimeout?.cancel(); connectTimeout = nil
+            isScanning = false
+            isConnectingOrConnected = false
+            peripheral = nil; characteristics = [:]; discovered = [:]
+            onFailure?(Self.stateMessage(state))
+            onState?(.offline)
+        case .unauthorized, .unsupported:
+            connectTimeout?.cancel(); connectTimeout = nil
+            isScanning = false
+            isConnectingOrConnected = false
+            peripheral = nil; characteristics = [:]
+            onFailure?(Self.stateMessage(state))
+            onState?(.failed)
+        case .unknown:
+            // 不显示虚假连接成功
+            onState?(.offline)
+        @unknown default:
+            onState?(.offline)
+        }
+    }
 
     func connect(_ device: OrbitDevice) {
         guard let entry = discovered.first(where: { $0.key.uuidString == device.id }) else {
             onFailure?("设备不在扫描结果中"); onState?(.failed); return
         }
+        guard !isConnectingOrConnected else { return } // 防重复创建连接
         manualDisconnect = false
+        isConnectingOrConnected = true
+        isScanning = false
         central.stopScan()
         onState?(.connecting)
         peripheral = entry.value.0
@@ -150,6 +232,8 @@ final class OrbitBLEManager: NSObject, OrbitTransport {
 
     func disconnect() {
         manualDisconnect = true
+        wantScan = false // 用户主动断开后不得自动重连/续扫
+        isConnectingOrConnected = false
         connectTimeout?.cancel(); connectTimeout = nil
         if let p = peripheral { central.cancelPeripheralConnection(p) }
         peripheral = nil; characteristics = [:]
@@ -167,7 +251,7 @@ final class OrbitBLEManager: NSObject, OrbitTransport {
 
 extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state != .poweredOn { onState?(.offline) }
+        handleCentralState(central.state)
     }
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
@@ -186,6 +270,7 @@ extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard peripheral === self.peripheral else { return }
         connectTimeout?.cancel(); connectTimeout = nil
+        isConnectingOrConnected = false
         onFailure?(error?.localizedDescription ?? "连接失败")
         onState?(.failed)
     }
@@ -197,6 +282,7 @@ extension OrbitBLEManager: CBCentralManagerDelegate, CBPeripheralDelegate {
             onState?(.reconnecting)
             central.connect(peripheral) // pending connect，等设备回来
         } else {
+            isConnectingOrConnected = false
             onState?(.offline)
         }
     }
