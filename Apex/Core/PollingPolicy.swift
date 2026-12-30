@@ -232,8 +232,8 @@ struct PollingScheduler {
         guard !due.isEmpty else { return [] }
 
         let gearDue = due.contains(.gear)
-        let fastPool = due.filter { $0.tier == .fast && $0 != .gear }
-        let nonFastPool = due.filter { $0.tier != .fast }
+        let fastPool = Array(due.filter { $0.tier == .fast && $0 != .gear })
+        let nonFastPool = Array(due.filter { $0.tier != .fast })
 
         var slots = Self.companionSlotsPerRound
         let predicted = (gearDue ? estimatedCost(for: .gear) : 0)
@@ -260,7 +260,7 @@ struct PollingScheduler {
         var companions: [PollingTask] = []
         for pool in poolOrder {
             let candidates = pool.filter { !companions.contains($0) }
-            let fallback = due.filter { $0 != .gear && !companions.contains($0) }
+            let fallback = Array(due.filter { $0 != .gear && !companions.contains($0) })
             if let chosen = pick(candidates.isEmpty ? fallback : candidates, now: now) {
                 companions.append(chosen)
             }
