@@ -94,7 +94,6 @@ struct DataView: View {
     private var segmented: some View {
         HStack(spacing: 0) {
             segment("实时", 0)
-            segment("趋势", 1)
             Button { editing = true } label: {
                 Text("自定义").font(.system(size: 17, weight: .semibold)).foregroundColor(DT.textSub)
                     .frame(maxWidth: .infinity).padding(.vertical, 12)
@@ -119,7 +118,6 @@ struct DataView: View {
                 header
                 segmented
                 hero
-                trendCard(height: mode == 1 ? 240 : 150)
                 featuredGrid
                 allData
                 Text("不支持的参数保持 --，不估算冒充实测。点「自定义」勾选与排序。")
