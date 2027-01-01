@@ -12,13 +12,19 @@ jobs:
         run: brew install xcodegen
       - name: Generate project
         run: xcodegen generate
+      - name: Simulators
+        run: xcrun simctl list devices available | head -20
       - name: Debug build + XCTest
         run: |
-          set -o pipefail
           xcodebuild test -project Apex.xcodeproj -scheme Apex \
             -configuration Debug \
             -destination 'platform=iOS Simulator,name=iPhone 16' \
-            CODE_SIGNING_ALLOWED=NO > ci.log 2>&1; ec=$?; grep -E "error:|warning: .*RideNav" ci.log | head -30; tail -20 ci.log; exit $ec
-      - name: Test summary
+            CODE_SIGNING_ALLOWED=NO > ci.log 2>&1 || true
+          grep -E "\.swift:[0-9]+:[0-9]+: (error|warning)" ci.log | head -30
+          grep -E "Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)|error:" ci.log | tail -10
+          grep -q "TEST SUCCEEDED" ci.log
+      - uses: actions/upload-artifact@v4
         if: always()
-        run: grep -E "Test Suite|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)" ci.log | tail -20
+        with:
+          name: ci-log
+          path: ci.log
