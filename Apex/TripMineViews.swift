@@ -198,10 +198,10 @@ struct TripView: View {
                 Image(systemName: icon)
                     .font(.system(size: 34, weight: .medium))
                     .foregroundColor(DT.accent)
-                    .frame(width: 44)
+                    .frame(width: 40)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(value).font(.system(size: 24, weight: .bold, design: .rounded))
+                        Text(value).font(.system(size: 28, weight: .bold, design: .rounded))
                             .foregroundColor(.white).monospacedDigit().lineLimit(1)
                             .minimumScaleFactor(0.6).layoutPriority(1)
                         if !unit.isEmpty {
