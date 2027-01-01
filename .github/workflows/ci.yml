@@ -18,7 +18,7 @@ jobs:
           xcodebuild test -project Apex.xcodeproj -scheme Apex \
             -configuration Debug \
             -destination 'platform=iOS Simulator,name=iPhone 16' \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ci.log | tail -40
+            CODE_SIGNING_ALLOWED=NO > ci.log 2>&1; ec=$?; grep -E "error:|warning: .*RideNav" ci.log | head -30; tail -20 ci.log; exit $ec
       - name: Test summary
         if: always()
         run: grep -E "Test Suite|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)" ci.log | tail -20
