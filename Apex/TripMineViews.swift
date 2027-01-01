@@ -203,9 +203,10 @@ struct TripView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(value).font(.system(size: 24, weight: .bold, design: .rounded))
                             .foregroundColor(.white).monospacedDigit().lineLimit(1)
-                            .minimumScaleFactor(0.65)
+                            .minimumScaleFactor(0.5).fixedSize(horizontal: false, vertical: true)
                         if !unit.isEmpty {
-                            Text(unit).font(.subheadline).foregroundColor(DT.textSub)
+                            Text(unit).font(.caption).foregroundColor(DT.textSub)
+                                .lineLimit(1).fixedSize()
                         }
                     }
                     Text(label).font(.subheadline).foregroundColor(DT.textSub)
@@ -218,7 +219,7 @@ struct TripView: View {
     private func durationText(_ sec: Double) -> String {
         let totalMin = Int(sec / 60)
         if totalMin < 60 { return "\(totalMin) 分钟" }
-        return "\(totalMin / 60) 小时 \(totalMin % 60) 分"
+        return "\(totalMin / 60)h \(totalMin % 60)m"
     }
 
     // MARK: 行程趋势（真实聚合：本周按天周一至周日 / 本月按日 / 今年按月）
