@@ -4,6 +4,7 @@ import Foundation
 // 禁止 BLE 数据包抢占模式：模式只由 switchMode 改变。
 @MainActor
 final class RideNavigationManager: ObservableObject {
+    static let shared = RideNavigationManager()
     @Published private(set) var mode: ApexMode = .idle
     @Published private(set) var navData = RideNavigationData()
 

@@ -44,10 +44,14 @@ final class OrbitStore: ObservableObject {
     }
 
     private func wire(_ t: OrbitTransport, generation: Int) {
+        // RIDE NAV 接线：导航传输层挂同一 transport，状态由下方 onState 转发（不抢占回调）
+        let rideBLE = RideBLETransport(transport: t)
+        RideNavigationManager.shared.attachBLE(rideBLE)
         t.onState = { [weak self] s in
             Task { @MainActor in
                 guard let self, self.transportGeneration == generation else { return }
                 self.state = s
+                rideBLE.notifyState(s)
                 self.log("状态 → \(s.rawValue)")
                 if s == .connected {
                     self.lastConnectedAt = Date()

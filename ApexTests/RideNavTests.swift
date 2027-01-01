@@ -105,6 +105,32 @@ final class RideNavTests: XCTestCase {
         ble.sendModeCommand(.rideNav)
         XCTAssertGreaterThanOrEqual(fake.sent.first?.seq ?? 0, 0x8000)
     }
+    func testBLEStateForwardingLifecycle() {
+        let fake = FakeTransport()
+        let ble = RideBLETransport(transport: fake)
+        let m = RideNavigationManager()
+        m.attachBLE(ble)
+        m.switchMode(.rideNav)
+        fake.sent.removeAll()
+        ble.notifyState(.connected)          // 已连接→模式命令+全量状态
+        XCTAssertTrue(fake.sent.contains { $0.type == .modeCommand })
+        XCTAssertTrue(fake.sent.contains { $0.type == .navState })
+        ble.notifyState(.reconnecting)       // 断开不误发
+        let countAfterDrop = fake.sent.count
+        ble.notifyState(.connected)          // 重连恢复
+        XCTAssertGreaterThan(fake.sent.count, countAfterDrop)
+    }
+    func testExitNavigationClearsData() {
+        let m = RideNavigationManager()
+        m.switchMode(.rideNav)
+        var d = RideNavigationData()
+        d.dataTimestamp = Date().addingTimeInterval(1)
+        d.currentSpeedKmh = .of(25)
+        m.receive(d)
+        XCTAssertEqual(m.navData.currentSpeedKmh.value, 25)
+        m.switchMode(.idle)
+        XCTAssertEqual(m.navData.currentSpeedKmh.availability, .unavailable)
+    }
     func testEncodeFlagsAndMode() {
         var d = RideNavigationData()
         d.currentSpeedKmh = .of(36.5)

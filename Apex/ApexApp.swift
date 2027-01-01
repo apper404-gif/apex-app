@@ -22,7 +22,7 @@ struct ContentView: View {
     @State private var tab: Int = {
         #if DEBUG
         if let v = ProcessInfo.processInfo.environment["SIM_TAB"],
-           let i = Int(v), (0...4).contains(i) { return i }
+           let i = Int(v), (0...5).contains(i) { return i }
         #endif
         return 0
     }()
@@ -56,6 +56,8 @@ struct ContentView: View {
                 .tabItem { Label("诊断", systemImage: "wrench.and.screwdriver") }.tag(3)
             TripView()
                 .tabItem { Label("行程", systemImage: "map") }.tag(4)
+            NavigationStack { RideNavView() }
+                .tabItem { Label("导航", systemImage: "location.north.line") }.tag(5)
         }
         .tint(DT.accent)
         .onChange(of: scenePhase) { _, phase in
