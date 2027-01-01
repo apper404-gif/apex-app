@@ -52,10 +52,10 @@ struct ContentView: View {
                 .tabItem { Label("首页", systemImage: "house") }.tag(0)
             CockpitView()
                 .tabItem { Label("驾驶舱", systemImage: "speedometer") }.tag(1)
-            TripView()
-                .tabItem { Label("行程", systemImage: "map") }.tag(2)
             NavigationStack { RideNavView() }
-                .tabItem { Label("导航", systemImage: "location.north.line") }.tag(3)
+                .tabItem { Label("导航", systemImage: "location.north.line") }.tag(2)
+            TripView()
+                .tabItem { Label("行程", systemImage: "map") }.tag(3)
         }
         .tint(DT.accent)
         .onChange(of: scenePhase) { _, phase in

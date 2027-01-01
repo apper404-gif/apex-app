@@ -202,7 +202,7 @@ struct HomeView: View {
                         NavigationLink { TripDetailView(trip: t) } label: { latestTripCard }
                             .buttonStyle(.plain)
                     } else {
-                        Button { tab = 2 } label: { latestTripCard }.buttonStyle(.plain)
+                        Button { tab = 3 } label: { latestTripCard }.buttonStyle(.plain)
                     }
                 }
                 .padding(DT.pagePadding)
