@@ -53,7 +53,7 @@ struct ContentView: View {
             CockpitView()
                 .tabItem { Label("驾驶舱", systemImage: "speedometer") }.tag(1)
             NavigationStack { RideNavView() }
-                .tabItem { Label("导航", systemImage: "location.north.line") }.tag(2)
+                .tabItem { Label("导航", systemImage: "arrow.triangle.turn.up.right.diamond.fill") }.tag(2)
             TripView()
                 .tabItem { Label("行程", systemImage: "map") }.tag(3)
         }
