@@ -74,7 +74,7 @@ struct DataView: View {
             Spacer()
             HStack(spacing: 6) {
                 Circle().fill(obd.isDataValid ? DT.accent : DT.textAux).frame(width: 8, height: 8)
-                Text(obd.isDataValid ? "\(obd.connectedName ?? "AD20") 已连接" : "等待 OBD 连接…")
+                Text(obd.isDataValid ? "\(obd.connectedName ?? "AD20") 已连接" : "等待 OBD 通电")
                     .font(.system(size: 10, weight: .semibold)).foregroundColor(.white).lineLimit(1).truncationMode(.tail)
                 Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 12)).foregroundColor(DT.textSub)
             }
