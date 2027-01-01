@@ -15,6 +15,12 @@ struct RideNavView: View {
         if d.remainingDistanceM.availability == .unavailable { return "已定位，等待导航路线" }
         return "导航中"
     }
+    private var turnText: String {
+        let f = manager.navData.distanceToNextTurnM
+        guard f.availability != .unavailable, let v = f.value else { return "--" }
+        let base = "距下个转向 \(Int(v.rounded())) m"
+        return f.availability == .stale ? base + "（数据过期）" : base
+    }
     private func text(_ f: RideField<Double>, _ fmt: String) -> String {
         guard f.availability != .unavailable, let v = f.value else { return "--" }
         return String(format: fmt, v)
@@ -45,8 +51,7 @@ struct RideNavView: View {
                         Text("航向").font(.caption).foregroundStyle(.gray)
                     }
                 }
-                Text(manager.navData.nextRoadName.availability == .unavailable
-                     ? "--" : (manager.navData.nextRoadName.value ?? "--"))
+                Text(turnText)
                     .font(.title2.bold()).foregroundStyle(.white)
                 Text("剩余 \(text(manager.navData.remainingDistanceM, "%.0f")) m")
                     .foregroundStyle(.gray)
