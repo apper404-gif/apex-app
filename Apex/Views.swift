@@ -215,12 +215,14 @@ struct HomeView: View {
             }
             .fullScreenCover(isPresented: $showData) {
                 ZStack(alignment: .topTrailing) {
+                    ApexBackground().ignoresSafeArea()
                     DataView().padding(.top, 44)
                     closeButton { showData = false }
                 }
             }
             .fullScreenCover(isPresented: $showDiagnostics) {
                 ZStack(alignment: .topTrailing) {
+                    ApexBackground().ignoresSafeArea()
                     DiagnosticsView().padding(.top, 44)
                     closeButton { showDiagnostics = false }
                 }
