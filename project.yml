@@ -54,6 +54,12 @@ targets:
       - path: Apex/Orbit/OrbitGATTProfile.swift
       - path: Apex/Orbit/OrbitDevice.swift
       - path: Apex/Orbit/OrbitBLEManager.swift
+      - path: Apex/RideNav/RideNavigationData.swift
+      - path: Apex/RideNav/RideNavigationProvider.swift
+      - path: Apex/RideNav/AppleRouteProvider.swift
+      - path: Apex/RideNav/RideBLETransport.swift
+      - path: Apex/RideNav/RideNavigationManager.swift
+      - path: Apex/RideNav/RideLocationManager.swift
     dependencies:
       - target: Apex
     settings:

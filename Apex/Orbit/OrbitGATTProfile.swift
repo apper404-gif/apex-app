@@ -27,6 +27,8 @@ enum OrbitMessageType: UInt8 {
     case command = 0x20
     case status = 0x30
     case otaControl = 0x40
+    case modeCommand = 0x50   // RIDE NAV 明确模式切换命令
+    case navState = 0x51      // RIDE NAV 导航状态
 }
 
 enum OrbitErrorCode: UInt8, Error {
