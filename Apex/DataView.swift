@@ -80,19 +80,6 @@ struct DataView: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            Button { showDiagnostics = true } label: {
-                Image(systemName: "wrench.and.screwdriver").font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(DT.accent)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
-            .onAppear {
-                if UserDefaults.standard.bool(forKey: "apex.openDiagnostics") {
-                    UserDefaults.standard.set(false, forKey: "apex.openDiagnostics")
-                    showDiagnostics = true
-                }
-            }
             Button { editing = true } label: {
                 HStack(spacing: 6) {
                     Text("自定义").font(.system(size: 14, weight: .semibold))
@@ -108,19 +95,6 @@ struct DataView: View {
     private var segmented: some View {
         HStack(spacing: 0) {
             segment("实时", 0)
-            Button { showDiagnostics = true } label: {
-                Image(systemName: "wrench.and.screwdriver").font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(DT.accent)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
-            .onAppear {
-                if UserDefaults.standard.bool(forKey: "apex.openDiagnostics") {
-                    UserDefaults.standard.set(false, forKey: "apex.openDiagnostics")
-                    showDiagnostics = true
-                }
-            }
             Button { editing = true } label: {
                 Text("自定义").font(.system(size: 17, weight: .semibold)).foregroundColor(DT.textSub)
                     .frame(maxWidth: .infinity).padding(.vertical, 12)
@@ -397,20 +371,7 @@ struct DataView: View {
                 Rectangle().fill(DT.accent).frame(width: 4, height: 22)
                 Text("全部数据").font(.system(size: 22, weight: .bold)).foregroundColor(.white)
                 Spacer()
-                Button { showDiagnostics = true } label: {
-                Image(systemName: "wrench.and.screwdriver").font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(DT.accent)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
-            .onAppear {
-                if UserDefaults.standard.bool(forKey: "apex.openDiagnostics") {
-                    UserDefaults.standard.set(false, forKey: "apex.openDiagnostics")
-                    showDiagnostics = true
-                }
-            }
-            Button { editing = true } label: {
+                Button { editing = true } label: {
                     HStack(spacing: 2) {
                         Text("更多").font(.system(size: 14))
                         Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))

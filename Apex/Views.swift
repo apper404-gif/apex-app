@@ -109,6 +109,8 @@ struct HomeView: View {
     @ObservedObject private var obd = TelemetryStore.shared
     @State private var showMine = false
     @State private var showPerformance = false
+    @State private var showData = false
+    @State private var showDiagnostics = false
     @State private var latestTrip: LocalTrip?
     @AppStorage("apex.vehicleName") private var vehicleName = "凯迪拉克 CT5"
     @AppStorage("apex.vehiclePlate") private var vehiclePlate = ""
@@ -193,7 +195,7 @@ struct HomeView: View {
                         shortcut("驾驶舱", "竞速仪表", 1)
                         diagnosticsShortcut
                         performanceShortcut
-                        shortcut("行程记录", latestTrip == nil ? "暂无" : "最近一次", 2)
+                        dataShortcut
                     }
 
                     if let t = latestTrip {
@@ -211,6 +213,8 @@ struct HomeView: View {
             .sheet(isPresented: $showMine) {
                 NavigationStack { MineView() }
             }
+            .sheet(isPresented: $showData) { DataView() }
+            .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
             .sheet(isPresented: $showPerformance) {
                 PerformanceView()
             }
@@ -250,6 +254,18 @@ struct HomeView: View {
         let km = t.distanceKm.map { String(format: "%.1f km", $0) } ?? "-- km"
         return "\(km) · \(zhDate(t.startTime))"
     }
+    private var dataShortcut: some View {
+        Button { showData = true } label: {
+            GlassCard(radius: 22) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("详细数据").font(.subheadline).bold().foregroundColor(.white)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    Text("全部参数").font(.caption2).foregroundColor(DT.textSub)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+        }.buttonStyle(PressScaleStyle())
+    }
     private var performanceShortcut: some View {
         Button { showPerformance = true } label: {
             GlassCard(radius: 22) {
@@ -264,8 +280,7 @@ struct HomeView: View {
     }
     private var diagnosticsShortcut: some View {
         Button {
-            UserDefaults.standard.set(true, forKey: "apex.openDiagnostics")
-            tab = 4
+            showDiagnostics = true
         } label: {
             GlassCard(radius: 22) {
                 VStack(alignment: .leading, spacing: 4) {

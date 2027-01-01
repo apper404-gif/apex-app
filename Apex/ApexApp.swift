@@ -46,7 +46,7 @@ struct ContentView: View {
     // 自定义底栏：6 个 Tab 原生 TabView 会自动折叠成「更多」，老大要求删掉更多、六页直达
     private var tabView: some View {
         // 原生 TabView 液态玻璃（选中胶囊滑动/折射为系统行为）；5 个 Tab 上限，
-        // 诊断并入数据页右上入口，行程导航居中
+        // 诊断/详细数据从首页快捷入口进，行程导航居中
         TabView(selection: $tab) {
             HomeView(tab: $tab)
                 .tabItem { Label("首页", systemImage: "house") }.tag(0)
@@ -56,8 +56,6 @@ struct ContentView: View {
                 .tabItem { Label("行程", systemImage: "map") }.tag(2)
             NavigationStack { RideNavView() }
                 .tabItem { Label("导航", systemImage: "location.north.line") }.tag(3)
-            DataView()
-                .tabItem { Label("数据", systemImage: "chart.bar") }.tag(4)
         }
         .tint(DT.accent)
         .onChange(of: scenePhase) { _, phase in
