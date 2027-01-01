@@ -66,7 +66,7 @@ struct DataView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             HStack(spacing: 0) {
                 Text("APE").font(.system(size: 28, weight: .heavy, design: .rounded)).foregroundColor(.white)
                 Text("X").font(.system(size: 28, weight: .heavy, design: .rounded)).foregroundColor(DT.accent)
