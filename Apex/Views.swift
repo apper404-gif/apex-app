@@ -215,13 +215,13 @@ struct HomeView: View {
             }
             .fullScreenCover(isPresented: $showData) {
                 ZStack(alignment: .topTrailing) {
-                    DataView().padding(.top, 56)
+                    DataView().padding(.top, 44)
                     closeButton { showData = false }
                 }
             }
             .fullScreenCover(isPresented: $showDiagnostics) {
                 ZStack(alignment: .topTrailing) {
-                    DiagnosticsView().padding(.top, 56)
+                    DiagnosticsView().padding(.top, 44)
                     closeButton { showDiagnostics = false }
                 }
             }
@@ -237,7 +237,7 @@ struct HomeView: View {
                 .foregroundColor(.white).frame(width: 40, height: 40)
                 .background(Color.white.opacity(0.12), in: Circle())
         }
-        .padding(.top, 8).padding(.trailing, 18)
+        .padding(.top, -14).padding(.trailing, 18)
     }
     private var latestTripCard: some View {
         GlassCard(radius: 24) {

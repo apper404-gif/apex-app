@@ -75,10 +75,10 @@ struct DataView: View {
             HStack(spacing: 6) {
                 Circle().fill(obd.isDataValid ? DT.accent : DT.textAux).frame(width: 8, height: 8)
                 Text(obd.isDataValid ? "\(obd.connectedName ?? "AD20") 已连接" : obd.statusText)
-                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                    .font(.system(size: 11, weight: .semibold)).foregroundColor(.white).lineLimit(1).truncationMode(.tail)
                 Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 12)).foregroundColor(DT.textSub)
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, 8).padding(.vertical, 6)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             Button { editing = true } label: {
                 HStack(spacing: 6) {
