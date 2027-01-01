@@ -8,6 +8,7 @@ struct DiagLogView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var tab = 0
     @State private var copied = false
+    @State private var copiedStats = false
     @State private var tick = Date()
 
     private var exportText: String {
@@ -80,6 +81,25 @@ struct DiagLogView: View {
                                 .font(.subheadline).foregroundColor(DT.textSub)
                                 .padding(.horizontal, 16).padding(.vertical, 13)
                                 .background(Color.white.opacity(0.08), in: Capsule())
+                        }.buttonStyle(PressScaleStyle())
+                    }
+                    HStack(spacing: 10) {
+                        Button {
+                            UIPasteboard.general.string = manager.diagStats.exportJSON(
+                                appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "--")
+                            copiedStats = true
+                        } label: {
+                            Label(copiedStats ? "统计已复制" : "导出 OBD 结构化统计", systemImage: "chart.bar.doc.horizontal")
+                                .font(.subheadline).bold().foregroundColor(.white)
+                                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                                .background(Color.white.opacity(0.12), in: Capsule())
+                        }.buttonStyle(PressScaleStyle())
+                        ShareLink(item: manager.diagStats.exportJSON(
+                            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "--")) {
+                            Label("分享统计 JSON", systemImage: "square.and.arrow.up")
+                                .font(.subheadline).bold().foregroundColor(.white)
+                                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                                .background(Color.white.opacity(0.12), in: Capsule())
                         }.buttonStyle(PressScaleStyle())
                     }
                     Picker("", selection: $tab) {

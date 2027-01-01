@@ -220,14 +220,29 @@ final class OBDManager: NSObject, ObservableObject {
     /// 仅参数字段被赋非 nil 新采样时由 didSet 记录；超时/无效/解析失败不赋值，
     /// 故不刷新。TelemetryStore 以此判定 stale，连接存活不再代理刷新全部参数。
     private(set) var paramSampleAt: [String: Date] = [:]
+    /// R3.0 诊断结构化统计（只观测，不参与调度/解析判定）
+    let diagStats = DiagStats()
+    private static let diagTaskByFieldKey: [String: String] = [
+        "engine_rpm": "engineRPM", "vehicle_speed": "vehicleSpeed",
+        "throttle": "throttle", "fuel_consumption": "fuelRate",
+        "maf": "maf", "engine_load": "engineLoad",
+        "accelerator_pedal_d": "acceleratorPedalD",
+        "accelerator_pedal_e": "acceleratorPedalE",
+        "battery_voltage": "batteryVoltage", "coolant_temp": "coolantTemperature",
+        "oil_temp": "oilTemperature", "trans_temp": "transmissionTemperature",
+        "intake_temp": "intakeTemperature", "intake_pressure": "intakePressure",
+        "ambient_temp": "ambientTemperature", "fuel_percent": "fuelLevel",
+    ]
     private func noteSample(_ key: String) {
         paramSampleAt[key] = Date()
         machine.markFieldValid(key)
+        if let task = Self.diagTaskByFieldKey[key] { diagStats.noteSuccess(task) }
     }
     /// 字段无效响应/超时：立即 stale（清采样时刻），不清其他字段、不填 0
     private func noteFieldInvalid(_ key: String) {
         paramSampleAt.removeValue(forKey: key)
         machine.markFieldInvalid(key); syncMachine()
+        if let task = Self.diagTaskByFieldKey[key] { diagStats.noteFailure(task) }
     }
     @Published var fuelPercent: Double? { didSet { if fuelPercent != nil { noteSample("fuel_percent") } } }
     @Published var rpm: Int? { didSet { if rpm != nil { noteSample("engine_rpm") }; notifyEngineSample(); noteSessionSample() } }
@@ -496,10 +511,12 @@ final class OBDManager: NSObject, ObservableObject {
         if connected {
             guard !connectionEventActive else { return }
             connectionEventActive = true
+            diagStats.noteBLEEvent("connected")
             onConnectionChange?(true)
         } else {
             guard connectionEventActive else { return }
             connectionEventActive = false
+            diagStats.noteBLEEvent("disconnected")
             if !manualDisconnect { onConnectionChange?(false) }
         }
     }
@@ -877,6 +894,8 @@ final class OBDManager: NSObject, ObservableObject {
     private func cancelQueuedCommands() {
         timeoutWork?.cancel(); timeoutWork = nil
         ad20TimeoutWork?.cancel(); ad20TimeoutWork = nil
+        diagStats.noteCancel(count: ([current].compactMap { $0 } + queue).count
+            + ([ad20Current].compactMap { $0 } + ad20Queue).count)
         let elm = ([current].compactMap { $0 } + queue)
         queue = []; current = nil; buffer = ""
         let ad20 = ([ad20Current].compactMap { $0 } + ad20Queue)
@@ -892,6 +911,7 @@ final class OBDManager: NSObject, ObservableObject {
             done("")
             return
         }
+        diagStats.noteEnqueue(length: queue.count + 1)
         queue.append((cmd, timeout, sid, { [weak self] r in
             guard self?.machine.sessionID == sid else { return }
             done(r)
@@ -937,6 +957,7 @@ final class OBDManager: NSObject, ObservableObject {
             return
         }
         queue.removeFirst()
+        diagStats.noteDequeue(length: queue.count)
         current = next
         buffer = ""
         let data = Data((next.cmd + "\r").utf8)
@@ -955,6 +976,7 @@ final class OBDManager: NSObject, ObservableObject {
         }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.current?.sessionID == next.sessionID else { return }
+            self.diagStats.noteQueueTimeout()
             self.log("命令 \(next.cmd) 超时（\(next.timeout)s），已收：\(self.buffer.isEmpty ? "（空）" : Self.printable(Data(self.buffer.utf8)))")
             self.finishCurrent()
         }
@@ -1271,6 +1293,7 @@ final class OBDManager: NSObject, ObservableObject {
         gearSource = source
         gearValue = value
         gearSampleAt = Date()
+        diagStats.noteSuccess("gear"); diagStats.noteGearParsed(value: value)
         gearFailRounds = 0
         gearKnownFailCount = 0
         gearSourceText = source == 0 ? "实测 PID 01A4" : "实测 PID 22199A"
@@ -1290,6 +1313,7 @@ final class OBDManager: NSObject, ObservableObject {
         gearSource = 2
         gearSelectorValue = value
         gearSelectorSampleAt = Date()
+        diagStats.noteSuccess("gear"); diagStats.noteGearParsed(value: value)
         gearValue = value >= 4 ? value - 3 : 0
         gearSampleAt = gearSelectorSampleAt
         gearFailRounds = 0
@@ -1298,6 +1322,7 @@ final class OBDManager: NSObject, ObservableObject {
     }
 
     private func noteGearRequestFailed(source: Int) {
+        diagStats.noteFailure("gear"); diagStats.noteGearLost(); diagStats.noteRetry("gear")
         if gearSource == source {
             gearKnownFailCount += 1
             if gearKnownFailCount >= 3 {
@@ -1404,6 +1429,7 @@ final class OBDManager: NSObject, ObservableObject {
     }
 
     private func enqueueELMTask(_ task: PollingTask) {
+        diagStats.noteRequest(task.rawValue)
         switch task {
         case .gear:
             enqueueGearELM()
@@ -2350,6 +2376,7 @@ extension OBDManager {
             done(nil)
             return
         }
+        diagStats.noteEnqueue(length: ad20Queue.count + 1)
         ad20Queue.append((payload, timeout, sid, match, { [weak self] r in
             guard self?.machine.sessionID == sid else { return }
             done(r)
@@ -2370,6 +2397,7 @@ extension OBDManager {
             return
         }
         ad20Queue.removeFirst()
+        diagStats.noteDequeue(length: ad20Queue.count)
         ad20Current = next
         let frame = ad20Frame(payload: next.payload)
         log("AD20 TX帧 payload: \(Self.hex(Data(next.payload))) 帧: \(Self.hex(frame))")
@@ -2382,6 +2410,7 @@ extension OBDManager {
         }
         let work = DispatchWorkItem { [weak self] in
             guard let self, let cur = self.ad20Current, cur.sessionID == next.sessionID else { return }
+            self.diagStats.noteQueueTimeout()
             self.log("AD20 请求超时（\(cur.timeout)s）：\(Self.hex(Data(cur.payload)))")
             self.ad20Current = nil
             cur.done(nil)
@@ -2722,6 +2751,7 @@ extension OBDManager {
     }
 
     private func enqueueAD20Task(_ task: PollingTask, proto: AD20Protocol) {
+        diagStats.noteRequest(task.rawValue)
         func pid(_ p: UInt8, timeout: Double, onInvalid: (() -> Void)? = nil,
                  _ apply: @escaping ([UInt8]) -> Void) {
             ad20EcuRequest(proto: proto, mode: 0x01, pid: p, timeout: timeout) { frame in
