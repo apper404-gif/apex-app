@@ -44,40 +44,20 @@ struct ContentView: View {
         }
     }
     // 自定义底栏：6 个 Tab 原生 TabView 会自动折叠成「更多」，老大要求删掉更多、六页直达
-    private func tabButton(_ i: Int, _ title: String, _ icon: String) -> some View {
-        Button { tab = i } label: {
-            VStack(spacing: 2) {
-                Image(systemName: icon).font(.system(size: 19))
-                Text(title).font(.system(size: 10))
-            }
-            .foregroundStyle(tab == i ? DT.accent : .gray)
-            .frame(maxWidth: .infinity)
-        }
-    }
     private var tabView: some View {
-        ZStack(alignment: .bottom) {
-            Group {
-                switch tab {
-                case 0: HomeView(tab: $tab)
-                case 1: CockpitView()
-                case 2: TripView()
-                case 3: NavigationStack { RideNavView() }
-                case 4: DataView()
-                default: DiagnosticsView()
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HStack(spacing: 0) {
-                tabButton(0, "首页", "house")
-                tabButton(1, "驾驶舱", "speedometer")
-                tabButton(2, "行程", "map")
-                tabButton(3, "导航", "location.north.line")
-                tabButton(4, "数据", "chart.bar")
-                tabButton(5, "诊断", "wrench.and.screwdriver")
-            }
-            .padding(.horizontal, 6).padding(.vertical, 8)
-            .modifier(LiquidGlassBar())
-            .padding(.horizontal, 12).padding(.bottom, 6)
+        // 原生 TabView 液态玻璃（选中胶囊滑动/折射为系统行为）；5 个 Tab 上限，
+        // 诊断并入数据页右上入口，行程导航居中
+        TabView(selection: $tab) {
+            HomeView(tab: $tab)
+                .tabItem { Label("首页", systemImage: "house") }.tag(0)
+            CockpitView()
+                .tabItem { Label("驾驶舱", systemImage: "speedometer") }.tag(1)
+            TripView()
+                .tabItem { Label("行程", systemImage: "map") }.tag(2)
+            NavigationStack { RideNavView() }
+                .tabItem { Label("导航", systemImage: "location.north.line") }.tag(3)
+            DataView()
+                .tabItem { Label("数据", systemImage: "chart.bar") }.tag(4)
         }
         .tint(DT.accent)
         .onChange(of: scenePhase) { _, phase in
@@ -88,17 +68,3 @@ struct ContentView: View {
 }
 
 
-// iOS 26 原生 Liquid Glass 底栏；iOS 18-25 回退毛玻璃
-struct LiquidGlassBar: ViewModifier {
-    func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            content.background(.ultraThinMaterial, in: Capsule())
-        }
-        #else
-        content.background(.ultraThinMaterial, in: Capsule())
-        #endif
-    }
-}
