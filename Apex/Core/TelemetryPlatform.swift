@@ -662,7 +662,11 @@ final class TelemetryStore: ObservableObject {
 
     private func validValue(_ p: TelemetryParameter) -> Double? {
         let v = latestTelemetry[p]
-        return v.quality == .valid ? v.value : nil
+        if v.quality == .valid { return v.value }
+        // stale 显示最后值防闪烁成 --；超30秒没新采样才真显 --
+        if v.quality == .stale, let ts = v.lastReceivedAt,
+           Date().timeIntervalSince(ts) < 30 { return v.value }
+        return nil
     }
     private func validInt(_ p: TelemetryParameter) -> Int? {
         validValue(p).map { Int($0.rounded()) }
