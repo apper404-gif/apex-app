@@ -1,7 +1,7 @@
 name: Build APEX IPA
 on:
   push:
-    branches: [main]
+    branches: [main, apex-orbit-ios-v1]
   workflow_dispatch:
 jobs:
   build:
