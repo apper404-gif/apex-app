@@ -25,8 +25,22 @@ final class TripAutoRefresh: ObservableObject {
             }
     }
 
+    private var offCandidateTask: Task<Void, Never>?
     private func handle(rpm: Double?) {
-        guard let rpm else { return } // 无数据（断连等）不判定熄火
+        guard let rpm else {
+            // 熄火时 AD20 常先断连、等不到转速=0 的采样：已打火状态下数据消失，
+            // 10秒内没恢复转速>0 就判定熄火（停车记录+行程拉取）
+            if engineWasRunning, offCandidateTask == nil {
+                offCandidateTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    guard !Task.isCancelled, let self, self.engineWasRunning else { return }
+                    self.offCandidateTask = nil
+                    self.handle(rpm: 0)
+                }
+            }
+            return
+        }
+        if rpm > 0 { offCandidateTask?.cancel(); offCandidateTask = nil }
         if rpm > 0 {
             engineWasRunning = true
             // 延迟期间重新打火：取消待执行的自动刷新
