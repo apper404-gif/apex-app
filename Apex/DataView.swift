@@ -49,7 +49,7 @@ struct DataView: View {
             Group {
                 if editing { editList } else { content }
             }
-            .background(Color.black.ignoresSafeArea())
+            .background(ApexBackground())
             .navigationBarHidden(true)
             .onAppear { noteRPM() }
             .onChange(of: obd.rpm) { _, _ in noteRPM() }
