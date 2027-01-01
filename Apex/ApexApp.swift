@@ -60,20 +60,20 @@ struct ContentView: View {
                 switch tab {
                 case 0: HomeView(tab: $tab)
                 case 1: CockpitView()
-                case 2: DataView()
-                case 3: DiagnosticsView()
-                case 4: TripView()
-                default: NavigationStack { RideNavView() }
+                case 2: TripView()
+                case 3: NavigationStack { RideNavView() }
+                case 4: DataView()
+                default: DiagnosticsView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             HStack(spacing: 0) {
                 tabButton(0, "首页", "house")
                 tabButton(1, "驾驶舱", "speedometer")
-                tabButton(2, "数据", "chart.bar")
-                tabButton(3, "诊断", "wrench.and.screwdriver")
-                tabButton(4, "行程", "map")
-                tabButton(5, "导航", "location.north.line")
+                tabButton(2, "行程", "map")
+                tabButton(3, "导航", "location.north.line")
+                tabButton(4, "数据", "chart.bar")
+                tabButton(5, "诊断", "wrench.and.screwdriver")
             }
             .padding(.horizontal, 6).padding(.vertical, 8)
             .background(.ultraThinMaterial, in: Capsule())
