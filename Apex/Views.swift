@@ -234,10 +234,10 @@ struct HomeView: View {
     private func closeButton(_ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark").font(.system(size: 15, weight: .bold))
-                .foregroundColor(.white).frame(width: 40, height: 40)
-                .background(Color.white.opacity(0.12), in: Circle())
+                .foregroundColor(.white).frame(width: 42, height: 42)
+                .background(.ultraThinMaterial, in: Circle())
         }
-        .padding(.top, 46).padding(.trailing, 18)
+        .padding(.top, 18).padding(.trailing, 18)
     }
     private var latestTripCard: some View {
         GlassCard(radius: 24) {
