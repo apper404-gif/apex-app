@@ -90,6 +90,7 @@ struct DataView: View {
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
+        .padding(.trailing, 52)
     }
 
     private var segmented: some View {
