@@ -43,21 +43,41 @@ struct ContentView: View {
             }
         }
     }
+    // 自定义底栏：6 个 Tab 原生 TabView 会自动折叠成「更多」，老大要求删掉更多、六页直达
+    private func tabButton(_ i: Int, _ title: String, _ icon: String) -> some View {
+        Button { tab = i } label: {
+            VStack(spacing: 2) {
+                Image(systemName: icon).font(.system(size: 19))
+                Text(title).font(.system(size: 10))
+            }
+            .foregroundStyle(tab == i ? DT.accent : .gray)
+            .frame(maxWidth: .infinity)
+        }
+    }
     private var tabView: some View {
-        // 原生 TabView：iOS 26+ 系统自动 Liquid Glass 悬浮胶囊栏（按压放大/滑动切换为系统行为），不自绘底栏
-        TabView(selection: $tab) {
-            HomeView(tab: $tab)
-                .tabItem { Label("首页", systemImage: "house") }.tag(0)
-            CockpitView()
-                .tabItem { Label("驾驶舱", systemImage: "speedometer") }.tag(1)
-            DataView()
-                .tabItem { Label("数据", systemImage: "chart.bar") }.tag(2)
-            DiagnosticsView()
-                .tabItem { Label("诊断", systemImage: "wrench.and.screwdriver") }.tag(3)
-            TripView()
-                .tabItem { Label("行程", systemImage: "map") }.tag(4)
-            NavigationStack { RideNavView() }
-                .tabItem { Label("导航", systemImage: "location.north.line") }.tag(5)
+        ZStack(alignment: .bottom) {
+            Group {
+                switch tab {
+                case 0: HomeView(tab: $tab)
+                case 1: CockpitView()
+                case 2: DataView()
+                case 3: DiagnosticsView()
+                case 4: TripView()
+                default: NavigationStack { RideNavView() }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack(spacing: 0) {
+                tabButton(0, "首页", "house")
+                tabButton(1, "驾驶舱", "speedometer")
+                tabButton(2, "数据", "chart.bar")
+                tabButton(3, "诊断", "wrench.and.screwdriver")
+                tabButton(4, "行程", "map")
+                tabButton(5, "导航", "location.north.line")
+            }
+            .padding(.horizontal, 6).padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .padding(.horizontal, 12).padding(.bottom, 6)
         }
         .tint(DT.accent)
         .onChange(of: scenePhase) { _, phase in
