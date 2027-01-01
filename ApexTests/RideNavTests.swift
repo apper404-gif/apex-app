@@ -1,6 +1,5 @@
 import XCTest
 import CoreLocation
-@testable import Apex
 
 final class FakeTransport: OrbitTransport {
     var onState: ((OrbitConnectionState) -> Void)?
