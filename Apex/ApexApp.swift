@@ -76,13 +76,25 @@ struct ContentView: View {
                 tabButton(5, "诊断", "wrench.and.screwdriver")
             }
             .padding(.horizontal, 6).padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: Capsule())
+            .modifier(LiquidGlassBar())
             .padding(.horizontal, 12).padding(.bottom, 6)
         }
         .tint(DT.accent)
         .onChange(of: scenePhase) { _, phase in
             // 回前台检查：未连接自动重连，已连接检查 ECU 数据是否过期
             if phase == .active { OBDManager.shared.appDidBecomeActive() }
+        }
+    }
+}
+
+
+// iOS 26 原生 Liquid Glass 底栏；iOS 18-25 回退毛玻璃
+struct LiquidGlassBar: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content.background(.ultraThinMaterial, in: Capsule())
         }
     }
 }
