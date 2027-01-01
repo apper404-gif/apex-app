@@ -203,10 +203,10 @@ struct TripView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(value).font(.system(size: 24, weight: .bold, design: .rounded))
                             .foregroundColor(.white).monospacedDigit().lineLimit(1)
-                            .minimumScaleFactor(0.5).fixedSize(horizontal: false, vertical: true)
+                            .minimumScaleFactor(0.6).layoutPriority(1)
                         if !unit.isEmpty {
                             Text(unit).font(.caption).foregroundColor(DT.textSub)
-                                .lineLimit(1).fixedSize()
+                                .lineLimit(1).minimumScaleFactor(0.7)
                         }
                     }
                     Text(label).font(.subheadline).foregroundColor(DT.textSub)
