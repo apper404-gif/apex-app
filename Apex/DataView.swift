@@ -87,6 +87,12 @@ struct DataView: View {
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
+            .onAppear {
+                if UserDefaults.standard.bool(forKey: "apex.openDiagnostics") {
+                    UserDefaults.standard.set(false, forKey: "apex.openDiagnostics")
+                    showDiagnostics = true
+                }
+            }
             Button { editing = true } label: {
                 HStack(spacing: 6) {
                     Text("自定义").font(.system(size: 14, weight: .semibold))
@@ -109,6 +115,12 @@ struct DataView: View {
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
+            .onAppear {
+                if UserDefaults.standard.bool(forKey: "apex.openDiagnostics") {
+                    UserDefaults.standard.set(false, forKey: "apex.openDiagnostics")
+                    showDiagnostics = true
+                }
+            }
             Button { editing = true } label: {
                 Text("自定义").font(.system(size: 17, weight: .semibold)).foregroundColor(DT.textSub)
                     .frame(maxWidth: .infinity).padding(.vertical, 12)
@@ -392,6 +404,12 @@ struct DataView: View {
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
+            .onAppear {
+                if UserDefaults.standard.bool(forKey: "apex.openDiagnostics") {
+                    UserDefaults.standard.set(false, forKey: "apex.openDiagnostics")
+                    showDiagnostics = true
+                }
+            }
             Button { editing = true } label: {
                     HStack(spacing: 2) {
                         Text("更多").font(.system(size: 14))

@@ -191,9 +191,9 @@ struct HomeView: View {
 
                     HStack(spacing: DT.cardSpacing) {
                         shortcut("驾驶舱", "竞速仪表", 1)
-                        shortcut("故障诊断", obd.dtcChecked ? "\(obd.storedDTCs.count) 个当前码" : "未扫描", 3)
+                        diagnosticsShortcut
                         performanceShortcut
-                        shortcut("行程记录", latestTrip == nil ? "暂无" : "最近一次", 4)
+                        shortcut("行程记录", latestTrip == nil ? "暂无" : "最近一次", 2)
                     }
 
                     if let t = latestTrip {
@@ -257,6 +257,22 @@ struct HomeView: View {
                     Text("0-100测速").font(.subheadline).bold().foregroundColor(.white)
                         .lineLimit(1).minimumScaleFactor(0.8)
                     Text("加速计时").font(.caption2).foregroundColor(DT.textSub)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+        }.buttonStyle(PressScaleStyle())
+    }
+    private var diagnosticsShortcut: some View {
+        Button {
+            UserDefaults.standard.set(true, forKey: "apex.openDiagnostics")
+            tab = 4
+        } label: {
+            GlassCard(radius: 22) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("故障诊断").font(.subheadline).bold().foregroundColor(.white)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    Text(obd.dtcChecked ? "\(obd.storedDTCs.count) 个当前码" : "未扫描")
+                        .font(.caption2).foregroundColor(DT.textSub)
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
