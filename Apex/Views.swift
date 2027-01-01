@@ -237,7 +237,7 @@ struct HomeView: View {
                 .foregroundColor(.white).frame(width: 42, height: 42)
                 .background(.ultraThinMaterial, in: Circle())
         }
-        .padding(.top, 18).padding(.trailing, 18)
+        .padding(.top, 4).padding(.trailing, 18)
     }
     private var latestTripCard: some View {
         GlassCard(radius: 24) {
