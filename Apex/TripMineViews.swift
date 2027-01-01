@@ -45,13 +45,7 @@ struct TripView: View {
             }
             .background(ApexBackground())
             .navigationBarHidden(true)
-            .onAppear {
-                reload()
-                // 进页面自动刷：距上次成功超10分钟就拉安吉星，不用手动点
-                if Date().timeIntervalSince1970 - lastSuccessAt > 600 {
-                    Task { await refreshTrail(auto: true) }
-                }
-            }
+            .onAppear { reload() }
             .refreshable {
                 await refreshTrail()
             }

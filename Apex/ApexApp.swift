@@ -62,7 +62,7 @@ struct ContentView: View {
         .tint(DT.accent)
         .onChange(of: scenePhase) { _, phase in
             // 回前台检查：未连接自动重连，已连接检查 ECU 数据是否过期
-            if phase == .active { OBDManager.shared.appDidBecomeActive(); TripAutoRefresh.shared.refreshIfStale() }
+            if phase == .active { OBDManager.shared.appDidBecomeActive() }
         }
     }
 }

@@ -59,14 +59,6 @@ final class TripAutoRefresh: ObservableObject {
         }
     }
 
-    /// 回前台/启动兜底：距上次成功超10分钟就拉，不依赖熄火触发
-    @MainActor
-    func refreshIfStale() {
-        let last = UserDefaults.standard.double(forKey: "apex.trailLastSuccessAt")
-        guard Date().timeIntervalSince1970 - last > 600 else { return }
-        Task { await refreshOnce() }
-    }
-
     @MainActor
     private func refreshOnce() async {
         pendingTask = nil
