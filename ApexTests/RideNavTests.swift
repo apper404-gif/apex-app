@@ -15,6 +15,7 @@ final class FakeTransport: OrbitTransport {
     func send(_ packet: OrbitPacket) { sent.append(packet) }
 }
 
+@MainActor
 final class RideNavTests: XCTestCase {
     func testModeIsolationNavDataIgnoredInOBDMode() {
         let m = RideNavigationManager()
@@ -28,10 +29,10 @@ final class RideNavTests: XCTestCase {
         let m = RideNavigationManager()
         m.switchMode(.rideNav)
         var newer = RideNavigationData()
-        newer.dataTimestamp = Date(timeIntervalSince1970: 2000)
+        newer.dataTimestamp = Date().addingTimeInterval(10)
         newer.currentSpeedKmh = .of(40)
         var older = RideNavigationData()
-        older.dataTimestamp = Date(timeIntervalSince1970: 1000)
+        older.dataTimestamp = Date().addingTimeInterval(5)
         older.currentSpeedKmh = .of(10)
         m.receive(newer); m.receive(older)
         XCTAssertEqual(m.navData.currentSpeedKmh.value, 40)
@@ -55,10 +56,11 @@ final class RideNavTests: XCTestCase {
     func testReconnectResendsModeAndFullState() {
         let fake = FakeTransport()
         let m = RideNavigationManager()
-        m.attachBLE(RideBLETransport(transport: fake))
+        let ble = RideBLETransport(transport: fake)
+        m.attachBLE(ble)
         m.switchMode(.rideNav)
         fake.sent.removeAll()
-        fake.onState?(.connected)
+        ble.notifyState(.connected)
         XCTAssertEqual(fake.sent.first?.type, .modeCommand)
         XCTAssertEqual(fake.sent.last?.type, .navState)
     }
@@ -88,6 +90,21 @@ final class RideNavTests: XCTestCase {
         let lm = RideLocationManager()
         lm.refreshFreshness(now: Date())   // 无定位不崩溃
         XCTAssertEqual(lm.speedKmh.availability, .unavailable)
+    }
+    func testPreviousSessionDataDropped() {
+        let m = RideNavigationManager()
+        m.switchMode(.rideNav)
+        var stale = RideNavigationData()
+        stale.dataTimestamp = Date().addingTimeInterval(-60)
+        stale.currentSpeedKmh = .of(99)
+        m.receive(stale)
+        XCTAssertEqual(m.navData.currentSpeedKmh.availability, .unavailable)
+    }
+    func testNavSeqPartition() {
+        let fake = FakeTransport()
+        let ble = RideBLETransport(transport: fake)
+        ble.sendModeCommand(.rideNav)
+        XCTAssertGreaterThanOrEqual(fake.sent.first?.seq ?? 0, 0x8000)
     }
     func testEncodeFlagsAndMode() {
         var d = RideNavigationData()

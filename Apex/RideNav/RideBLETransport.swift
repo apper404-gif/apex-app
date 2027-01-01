@@ -4,7 +4,8 @@ import Foundation
 // 模式切换走明确 modeCommand 命令，ESP32 不得凭数据包推断模式。
 final class RideBLETransport {
     private let transport: OrbitTransport
-    private var seq: UInt16 = 0
+    // seq 分区：导航包用 0x8000 起，避开 OrbitStore 从低位递增的 config seq
+    private var seq: UInt16 = 0x8000
     private(set) var lastSentAt: Date?
     private(set) var connected = false
     var minInterval: TimeInterval = 0.5   // 2Hz
@@ -12,22 +13,34 @@ final class RideBLETransport {
 
     init(transport: OrbitTransport) {
         self.transport = transport
-        let prev = transport.onState
-        transport.onState = { [weak self] state in
-            prev?(state)
-            guard let self else { return }
-            let nowConnected = state == .connected
-            if nowConnected && !self.connected { self.onReconnect?() }
-            self.connected = nowConnected
-        }
+        // 不赋值 transport.onState：该回调归 OrbitStore 所有，抢占会互相覆盖。
+        // 连接状态由持有方转发到 notifyState。
+    }
+    func notifyState(_ state: OrbitConnectionState) {
+        let nowConnected = state == .connected
+        if nowConnected && !connected { onReconnect?() }
+        connected = nowConnected
     }
 
     private func nextSeq() -> UInt16 { seq &+= 1; return seq }
 
+    private var modeRetry: DispatchWorkItem?
+    // 无 ACK 协议：模式命令连发 3 次（0/0.3/0.9s），新命令取消旧重发
     func sendModeCommand(_ mode: ApexMode) {
-        transport.send(OrbitPacket(type: .modeCommand, seq: nextSeq(),
-                                   payload: Data([mode.rawValue])))
+        modeRetry?.cancel()
+        let packet = { OrbitPacket(type: .modeCommand, seq: self.nextSeq(),
+                                   payload: Data([mode.rawValue])) }
+        transport.send(packet())
+        for delay in [0.3, 0.9] {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.transport.send(packet())
+            }
+            modeRetry = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
     }
+    func clearPending() { pending = nil }
 
     // 频率控制：间隔内只保留最新一份，force 用于重连全量恢复
     private var pending: RideNavigationData?

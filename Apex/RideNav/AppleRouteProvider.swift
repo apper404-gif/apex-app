@@ -11,15 +11,22 @@ final class AppleRouteProvider: RideNavigationProvider {
 
     private(set) var route: MKRoute?
     private var destination: CLLocationCoordinate2D?
+    private var planGeneration = 0
 
     func planRoute(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D) async -> Bool {
+        planGeneration += 1
+        let gen = planGeneration
         destination = to
         let req = MKDirections.Request()
         req.source = MKMapItem(placemark: MKPlacemark(coordinate: from))
         req.destination = MKMapItem(placemark: MKPlacemark(coordinate: to))
         req.transportType = .automobile
         guard let resp = try? await MKDirections(request: req).calculate(),
-              let r = resp.routes.first else { route = nil; return false }
+              let r = resp.routes.first else {
+            if gen == planGeneration { route = nil }
+            return false
+        }
+        guard gen == planGeneration else { return false }   // 旧算路结果不回写
         route = r
         return true
     }
@@ -57,7 +64,7 @@ final class AppleRouteProvider: RideNavigationProvider {
         onData?(data)
     }
 
-    func stop() { route = nil }
+    func stop() { planGeneration += 1; route = nil }
 
     static func direction(from instruction: String) -> RideTurnDirection {
         if instruction.contains("掉头") { return .uTurn }

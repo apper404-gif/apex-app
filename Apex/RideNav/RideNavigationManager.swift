@@ -2,6 +2,7 @@ import Foundation
 
 // 统一模式状态机 IDLE / OBD / RIDE_NAV。手动切换优先，自动识别未启用。
 // 禁止 BLE 数据包抢占模式：模式只由 switchMode 改变。
+@MainActor
 final class RideNavigationManager: ObservableObject {
     @Published private(set) var mode: ApexMode = .idle
     @Published private(set) var navData = RideNavigationData()
@@ -9,6 +10,7 @@ final class RideNavigationManager: ObservableObject {
     let locationManager = RideLocationManager()
     private var provider: RideNavigationProvider
     private var ble: RideBLETransport?
+    private var sessionEnteredAt = Date(timeIntervalSince1970: 0)
 
     init(provider: RideNavigationProvider = AppleRouteProvider()) {
         self.provider = provider
@@ -37,6 +39,8 @@ final class RideNavigationManager: ObservableObject {
             navData = RideNavigationData()
         }
         mode = target
+        sessionEnteredAt = Date()
+        ble?.clearPending()
         ble?.sendModeCommand(target)
         if target == .rideNav { locationManager.start() }
     }
@@ -44,6 +48,8 @@ final class RideNavigationManager: ObservableObject {
     // 只接受比当前更新的数据；非 RIDE_NAV 模式不处理导航数据、不向圆屏发送
     func receive(_ data: RideNavigationData) {
         guard mode == .rideNav else { return }
+        // 上一轮会话的迟到数据（时间戳早于本轮进入时刻）丢弃
+        guard data.dataTimestamp >= sessionEnteredAt else { return }
         guard data.isNewer(than: navData) || navData.dataTimestamp.timeIntervalSince1970 == 0
         else { return }
         navData = data
