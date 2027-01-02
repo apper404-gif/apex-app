@@ -58,6 +58,10 @@ struct ContentView: View {
                 .tabItem { Label("行程", systemImage: "map") }.tag(3)
         }
         .tint(DT.accent)
+        .onChange(of: tab) { _, newTab in
+            // 轮询可见页：导航/行程页非可见参数降频（不改界面）。
+            OBDManager.shared.visibleTab = newTab
+        }
         .onChange(of: scenePhase) { _, phase in
             // 回前台检查：未连接自动重连，已连接检查 ECU 数据是否过期
             if phase == .active { OBDManager.shared.appDidBecomeActive() }

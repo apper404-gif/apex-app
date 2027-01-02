@@ -25,16 +25,19 @@ final class PollingFairnessTests: XCTestCase {
     /// 虚拟时间仿真。duration 返回 (实际耗时, 是否成功)。
     private func simulate(seconds: TimeInterval,
                           available: Set<PollingTask> = Set(PollingTask.allCases),
+                          visible: Set<PollingTask>? = nil,
+                          unsupported: Set<PollingTask> = [],
                           explicitRecord: Bool = true,
                           duration: (PollingTask, Int) -> (TimeInterval, Bool)) -> Metrics {
         var scheduler = PollingScheduler()
+        for task in unsupported { scheduler.markUnsupported(task) }
         var metrics = Metrics()
         var lastStart: [PollingTask: TimeInterval] = [:]
         var attempt: [PollingTask: Int] = [:]
         var now: TimeInterval = 0
         while now < seconds {
             let batch = scheduler.select(now: t0.addingTimeInterval(now),
-                                         available: available)
+                                         available: available, visible: visible)
             guard !batch.isEmpty else {
                 metrics.skippedTicks += 1
                 now += 0.05
@@ -77,37 +80,37 @@ final class PollingFairnessTests: XCTestCase {
     func testA_Request80ms_NoStarvationAndFastKept() {
         let m = simulate(seconds: 120) { _, _ in (0.08, true) }
         assertNoStarvation(m)
-        XCTAssertGreaterThanOrEqual(m.count(.gear), 400)
-        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 200)
-        XCTAssertGreaterThanOrEqual(m.count(.vehicleSpeed), 200)
-        XCTAssertGreaterThanOrEqual(m.count(.throttle), 60)
-        XCTAssertGreaterThanOrEqual(m.count(.coolantTemperature), 12)
-        XCTAssertGreaterThanOrEqual(m.count(.fuelLevel), 4)
-        XCTAssertGreaterThanOrEqual(m.count(.probe), 2)
-        XCTAssertLessThanOrEqual(m.maxGap[.gear] ?? 99, 0.3)
-        XCTAssertLessThanOrEqual(m.maxGap[.engineRPM] ?? 99, 0.6)
+        XCTAssertGreaterThanOrEqual(m.count(.gear), 280)
+        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 150)
+        XCTAssertGreaterThanOrEqual(m.count(.vehicleSpeed), 150)
+        XCTAssertGreaterThanOrEqual(m.count(.throttle), 100)
+        XCTAssertGreaterThanOrEqual(m.count(.coolantTemperature), 14)
+        XCTAssertGreaterThanOrEqual(m.count(.fuelLevel), 10)
+        XCTAssertGreaterThanOrEqual(m.count(.probe), 3)
+        XCTAssertLessThanOrEqual(m.maxGap[.gear] ?? 99, 0.75)
+        XCTAssertLessThanOrEqual(m.maxGap[.engineRPM] ?? 99, 0.9)
     }
 
     // B. 单请求 0.12 秒，120 秒。
     func testB_Request120ms_NoStarvation() {
         let m = simulate(seconds: 120) { _, _ in (0.12, true) }
         assertNoStarvation(m)
-        XCTAssertGreaterThanOrEqual(m.count(.gear), 250)
-        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 120)
-        XCTAssertGreaterThanOrEqual(m.count(.vehicleSpeed), 120)
-        XCTAssertGreaterThanOrEqual(m.count(.throttle), 35)
-        XCTAssertGreaterThanOrEqual(m.count(.coolantTemperature), 8)
-        XCTAssertGreaterThanOrEqual(m.count(.probe), 2)
-        XCTAssertLessThanOrEqual(m.maxGap[.gear] ?? 99, 0.45)
+        XCTAssertGreaterThanOrEqual(m.count(.gear), 200)
+        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 100)
+        XCTAssertGreaterThanOrEqual(m.count(.vehicleSpeed), 100)
+        XCTAssertGreaterThanOrEqual(m.count(.throttle), 65)
+        XCTAssertGreaterThanOrEqual(m.count(.coolantTemperature), 10)
+        XCTAssertGreaterThanOrEqual(m.count(.probe), 3)
+        XCTAssertLessThanOrEqual(m.maxGap[.gear] ?? 99, 0.65)
     }
 
     // C. 全部请求超时（耗时 = 各任务 timeout），120 秒。
     func testC_AllTimeout_EveryTaskStillAttempted() {
         let m = simulate(seconds: 120) { task, _ in (task.timeout, false) }
         assertNoStarvation(m)
-        XCTAssertGreaterThanOrEqual(m.count(.gear), 70)
-        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 35)
-        XCTAssertGreaterThanOrEqual(m.count(.vehicleSpeed), 35)
+        XCTAssertGreaterThanOrEqual(m.count(.gear), 60)
+        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 40)
+        XCTAssertGreaterThanOrEqual(m.count(.vehicleSpeed), 40)
         for task in PollingTask.allCases {
             XCTAssertEqual(m.timeouts[task] ?? 0, m.count(task), "\(task)")
         }
@@ -119,9 +122,9 @@ final class PollingFairnessTests: XCTestCase {
             task.tier == .fast ? (0.06, true) : (0.12, true)
         }
         assertNoStarvation(m)
-        XCTAssertGreaterThanOrEqual(m.hz(.gear, seconds: 120), 3)
-        XCTAssertGreaterThanOrEqual(m.hz(.engineRPM, seconds: 120), 1.5)
-        XCTAssertGreaterThanOrEqual(m.hz(.vehicleSpeed, seconds: 120), 1.5)
+        XCTAssertGreaterThanOrEqual(m.hz(.gear, seconds: 120), 2.2)
+        XCTAssertGreaterThanOrEqual(m.hz(.engineRPM, seconds: 120), 1.2)
+        XCTAssertGreaterThanOrEqual(m.hz(.vehicleSpeed, seconds: 120), 1.2)
     }
 
     // E. 慢参数连续超时，快参数正常：超时退避后快参数不被拖死，
@@ -131,8 +134,8 @@ final class PollingFairnessTests: XCTestCase {
             task.tier == .fast ? (0.08, true) : (task.timeout, false)
         }
         assertNoStarvation(m)
-        XCTAssertGreaterThanOrEqual(m.count(.gear), 250)
-        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 100)
+        XCTAssertGreaterThanOrEqual(m.count(.gear), 170)
+        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 150)
         for task in PollingTask.allCases where task.tier != .fast {
             XCTAssertGreaterThanOrEqual(m.count(task), 1, "\(task)")
             XCTAssertEqual(m.timeouts[task] ?? 0, m.count(task), "\(task)")
@@ -149,8 +152,8 @@ final class PollingFairnessTests: XCTestCase {
             }
         }
         assertNoStarvation(m)
-        XCTAssertGreaterThanOrEqual(m.count(.gear), 250)
-        XCTAssertGreaterThanOrEqual(m.count(.throttle), 20)
+        XCTAssertGreaterThanOrEqual(m.count(.gear), 170)
+        XCTAssertGreaterThanOrEqual(m.count(.throttle), 50)
     }
 
     // G. 参数数量增加：全量 19 个任务时仍无饥饿，挡位退化有界。
@@ -203,8 +206,8 @@ final class PollingFairnessTests: XCTestCase {
         XCTAssertEqual(first.first, .gear)
         XCTAssertTrue(first.contains(.engineRPM))
         let m = simulate(seconds: 120) { _, _ in (0.12, true) }
-        XCTAssertLessThanOrEqual(m.maxGap[.gear] ?? 99, 0.45)
-        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 120)
+        XCTAssertLessThanOrEqual(m.maxGap[.gear] ?? 99, 0.65)
+        XCTAssertGreaterThanOrEqual(m.count(.engineRPM), 100)
     }
 
     // 生产路径：不显式 recordCompletion，靠 select 推断批次实际成本，
@@ -212,7 +215,74 @@ final class PollingFairnessTests: XCTestCase {
     func testProductionInferencePath_NoStarvation() {
         let m = simulate(seconds: 120, explicitRecord: false) { _, _ in (0.08, true) }
         assertNoStarvation(m)
-        XCTAssertGreaterThanOrEqual(m.count(.gear), 350)
-        XCTAssertGreaterThanOrEqual(m.count(.throttle), 40)
+        XCTAssertGreaterThanOrEqual(m.count(.gear), 280)
+        XCTAssertGreaterThanOrEqual(m.count(.throttle), 100)
+    }
+
+    // K. 已确认不支持（大气压/进气压力/probe）本连接内永不选中，
+    //    即使调用层仍放入 available；reset 后恢复可探测。
+    func testK_ConfirmedUnsupported_NeverSelectedUntilReset() {
+        let unsupported: Set<PollingTask> = [.barometricPressure, .intakePressure, .probe]
+        let m = simulate(seconds: 120, unsupported: unsupported) { _, _ in (0.1, true) }
+        for task in unsupported {
+            XCTAssertEqual(m.count(task), 0, "\(task)")
+        }
+        var scheduler = PollingScheduler()
+        scheduler.markUnsupported(.barometricPressure)
+        let batch = scheduler.select(now: t0, available: Set(PollingTask.allCases))
+        XCTAssertFalse(batch.contains(.barometricPressure))
+        scheduler.reset()
+        let afterReset = scheduler.select(now: t0, available: [.barometricPressure])
+        XCTAssertEqual(afterReset, [.barometricPressure])
+    }
+
+    // L. 非当前页可见参数降频：导航页可见集下油温次数显著少于全量可见，
+    //    可见的油量/水温/电压保底间隔有界。
+    func testL_NonVisibleTasksDowngraded() {
+        let available = Set(PollingTask.allCases)
+            .subtracting([.barometricPressure, .intakePressure, .probe])
+        let navVisible: Set<PollingTask> = [.gear, .engineRPM, .vehicleSpeed,
+                                            .fuelLevel, .coolantTemperature, .batteryVoltage]
+        let realistic: (PollingTask, Int) -> (TimeInterval, Bool) = { task, _ in
+            switch task {
+            case .gear: return (0.12, true)
+            case .engineRPM, .vehicleSpeed: return (0.29, true)
+            default: return (0.35, true)
+            }
+        }
+        let nav = simulate(seconds: 300, available: available,
+                           visible: navVisible, duration: realistic)
+        let all = simulate(seconds: 300, available: available, duration: realistic)
+        XCTAssertLessThan(nav.count(.oilTemperature) * 2, all.count(.oilTemperature))
+        XCTAssertLessThanOrEqual(nav.maxGap[.fuelLevel] ?? 99, 12)
+        XCTAssertLessThanOrEqual(nav.maxGap[.coolantTemperature] ?? 99, 12)
+        XCTAssertLessThanOrEqual(nav.maxGap[.batteryVoltage] ?? 99, 12)
+    }
+
+    // M. 真实吞吐（挡位 0.12/转速车速 0.29/其余 0.35 秒）慢参数保底：
+    //    低速任务最长间隔约 ≤12 秒（实车曾 51 秒），挡位间隔 ≤1.3 秒。
+    func testM_RealisticThroughput_SlowGuarantee() {
+        let available = Set(PollingTask.allCases)
+            .subtracting([.barometricPressure, .intakePressure, .probe])
+        let m = simulate(seconds: 600, available: available) { task, _ in
+            switch task {
+            case .gear: return (0.12, true)
+            case .engineRPM, .vehicleSpeed: return (0.29, true)
+            default: return (0.35, true)
+            }
+        }
+        for task in available where task.tier == .low {
+            XCTAssertLessThanOrEqual(m.maxGap[task] ?? 99, 12, "\(task)")
+        }
+        XCTAssertLessThanOrEqual(m.maxGap[.gear] ?? 99, 1.3)
+        XCTAssertGreaterThan(m.count(.fuelLevel), 40)
+    }
+
+    // N. 车速显示校准：+3 且静止保持 0；精确值不受 +3 影响。
+    func testN_SpeedDisplayCalibration() {
+        XCTAssertEqual(SpeedCalibration.displayKmh(raw: 0), 0)
+        XCTAssertEqual(SpeedCalibration.displayKmh(raw: 77), 83)
+        XCTAssertEqual(SpeedCalibration.displayKmh(raw: 100), 107)
+        XCTAssertEqual(SpeedCalibration.exactKmh(raw: 100), 103.9, accuracy: 0.001)
     }
 }

@@ -51,6 +51,7 @@ targets:
       - path: ApexTests
       - path: Apex/Core/BLESessionState.swift
       - path: Apex/Core/PollingPolicy.swift
+      - path: Apex/Core/SpeedCalibration.swift
       - path: Apex/Core/DiagStats.swift
       - path: Apex/Orbit/OrbitGATTProfile.swift
       - path: Apex/Orbit/OrbitDevice.swift

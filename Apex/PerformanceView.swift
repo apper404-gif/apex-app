@@ -28,6 +28,8 @@ struct PerformanceView: View {
     @State private var maxRPM: Int?
 
     private let historyKey = "apex.performance.0to100.history"
+    /// 0-100 按 OBD 原始车速判定（老大定：不用 +3 校准后数据、不用 GPS）；
+    /// 界面车速显示仍为 +3 校准值。
     private var speed: Double? { obd.speedKmh.map(Double.init) }
     private var elapsed: Double {
         if let result { return result.total }
@@ -60,7 +62,7 @@ struct PerformanceView: View {
                     actionButton
                     historyStrip
                     historySection
-                    Text("计时使用 OBD 车速采样并对 0 / 60 / 100 km/h 交点做线性插值；车速采样间隔会影响精度。请在封闭场地测试。")
+                    Text("计时使用 OBD 原始车速采样（不用 GPS、不含 +3 显示校准），对 0 / 60 / 100 km/h 交点做线性插值；采样间隔约 0.3-0.9 秒会影响精度，成绩含采样质量误差。请在封闭场地测试。")
                         .font(.caption2).foregroundColor(DT.textAux)
                 }
                 .padding(DT.pagePadding)
@@ -155,7 +157,7 @@ struct PerformanceView: View {
                         .foregroundColor(.white).monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
                     Text("s").font(.system(size: 22, weight: .bold)).foregroundColor(DT.textSub)
                 }
-                Text("车速 \(fmt(obd.speedKmh)) km/h · 转速 \(fmt(obd.rpm)) rpm")
+                Text("车速 \(fmt(obd.calibratedSpeedKmh)) km/h · 转速 \(fmt(obd.rpm)) rpm")
                     .font(.subheadline).foregroundColor(DT.textSub).monospacedDigit()
             }
             .frame(width: 280, height: 300, alignment: .center)

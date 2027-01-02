@@ -251,14 +251,16 @@ final class OBDManager: NSObject, ObservableObject {
     /// 显示与到 100 判定用原始真实值（老大定，界面标注「OBD真实速度」）。
     @Published var speedKmh: Int? { didSet { if speedKmh != nil { noteSample("vehicle_speed") }; notifyEngineSample(); noteSessionSample() } }
     /// 车速校准系数（老大实测：仪表 80 / OBD 77）：全 App 唯一定义处
-    static let speedCalibrationFactor: Double = 1.039
+    static let speedCalibrationFactor: Double = SpeedCalibration.factor
     /// 校准车速精确值（本次里程积分用；0-100 判定改用原始真实值）
     var calibratedSpeedExact: Double? {
         speedKmh.map { Double($0) * Self.speedCalibrationFactor }
     }
-    /// 校准车速显示值（四舍五入整数，仪表盘/车辆页/首页卡/灵动岛统一用这个）
+    /// 校准车速显示值（原始 ×1.039 四舍五入再 +3；静止 0 保持 0 不显 3）。
+    /// 仪表盘/车辆页/首页卡/灵动岛统一用这个；0-100 判定用 OBD 原始值，
+    /// 里程积分用 calibratedSpeedExact，均不受 +3 影响。见 SpeedCalibration。
     var calibratedSpeedKmh: Int? {
-        calibratedSpeedExact.map { Int($0.rounded()) }
+        speedKmh.map { SpeedCalibration.displayKmh(raw: $0) }
     }
     /// 转速/车速采样回调（App 注入 VehicleStore 判定已启动/已熄火）。
     /// 此前 rpm 只显示在 OBD 页，从未接到车辆状态——开车也显示已熄火的根源之一。
@@ -428,6 +430,18 @@ final class OBDManager: NSObject, ObservableObject {
     private var bitmapProbeIndex = 0       // 位图 00/20/40/60 逐个低优先级探测
     private var pollingScheduler = PollingScheduler()
     private var pollingStartedAt: Date?
+    /// 当前底栏页（App 注入）：0 首页 / 1 驾驶舱全量可见；
+    /// 2 导航 / 3 行程只高频保快参数与油量水温电压，其余降频 4 倍。
+    var visibleTab: Int = 0
+    private var visiblePollingTasks: Set<PollingTask>? {
+        switch visibleTab {
+        case 2, 3:
+            return [.gear, .engineRPM, .vehicleSpeed,
+                    .fuelLevel, .coolantTemperature, .batteryVoltage]
+        default:
+            return nil
+        }
+    }
     private var freezeFrameProbePending = false
     @Published var clearingDTCs = false
     private var oilTempFailCount = 0
@@ -1147,7 +1161,9 @@ final class OBDManager: NSObject, ObservableObject {
         if pollOnce() { pollStartedRounds += 1 }
         // .common 模式：界面滚动/后台保活期间 Timer 不停（默认模式滚动就停拍）
         pollTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            guard let self, self.machine.sessionID == pollSession else {
+            guard let self, self.machine.sessionID == pollSession, self.isConnected else {
+                // BLE 已断开（含迟到断开回调被消费的情形）立即停轮询，
+                // 不再向死链路空转请求；重连初始化完成后 startPolling 恢复。
                 self?.pollTimer?.invalidate(); self?.pollTimer = nil
                 return
             }
@@ -1192,8 +1208,11 @@ final class OBDManager: NSObject, ObservableObject {
         if baroSupported != false { tasks.insert(.barometricPressure) }
         tasks.insert(.fuelLevel)
         let probeReady = pollingStartedAt.map { now.timeIntervalSince($0) >= 3 } ?? false
-        if probeReady, freezeFrameProbePending || bitmapProbeIndex < 4 || manualProbeIndex < 4 {
-            tasks.insert(.probe)
+        if freezeFrameProbePending || bitmapProbeIndex < 4 || manualProbeIndex < 4 {
+            if probeReady { tasks.insert(.probe) }
+        } else {
+            // 探测项全部做完：本连接内不再排 probe 槽位。
+            pollingScheduler.markUnsupported(.probe)
         }
         return tasks
     }
@@ -1412,7 +1431,8 @@ final class OBDManager: NSObject, ObservableObject {
         baroFailCount += 1
         if baroFailCount >= 3, baroSupported != true {
             baroSupported = false
-            log("大气压 PID 33 无响应，增压换算改用标准大气压 101kPa 兜底")
+            pollingScheduler.markUnsupported(.barometricPressure)
+            log("大气压 PID 33 无响应，判定不支持本连接停发，增压换算改用标准大气压 101kPa 兜底")
             applyBoost()
         }
     }
@@ -1421,8 +1441,9 @@ final class OBDManager: NSObject, ObservableObject {
     @discardableResult
     private func pollOnce() -> Bool {
         if ad20Mode { return ad20PollOnce() }
-        guard initDone, elmReady, queue.isEmpty, current == nil else { return false }
-        let tasks = pollingScheduler.select(now: Date(), available: availablePollingTasks(now: Date()))
+        guard isConnected, initDone, elmReady, queue.isEmpty, current == nil else { return false }
+        let tasks = pollingScheduler.select(now: Date(), available: availablePollingTasks(now: Date()),
+                                        visible: visiblePollingTasks)
         guard !tasks.isEmpty else { return false }
         for task in tasks { enqueueELMTask(task) }
         return true
@@ -1545,7 +1566,8 @@ final class OBDManager: NSObject, ObservableObject {
                     self.intakePressureKPa = Double(v); self.intakePressureSupported = true
                 } else if probing {
                     self.intakePressureSupported = false
-                    self.log("进气压力 PID 0B 探测无响应，判定不支持，停发")
+                    self.pollingScheduler.markUnsupported(.intakePressure)
+                    self.log("进气压力 PID 0B 探测无响应，判定不支持本连接停发")
                 }
             }
         case .ambientTemperature:
@@ -2742,9 +2764,10 @@ extension OBDManager {
     /// 快/非快双槽 WFQ，慢 PID 不再整批排队也不会被饿死。
     @discardableResult
     func ad20PollOnce() -> Bool {
-        guard initDone, elmReady, ad20Current == nil, ad20Queue.isEmpty, ad20ProtocolIndex >= 0 else { return false }
+        guard isConnected, initDone, elmReady, ad20Current == nil, ad20Queue.isEmpty, ad20ProtocolIndex >= 0 else { return false }
         let proto = Self.ad20Protocols[ad20ProtocolIndex]
-        let tasks = pollingScheduler.select(now: Date(), available: availablePollingTasks(now: Date()))
+        let tasks = pollingScheduler.select(now: Date(), available: availablePollingTasks(now: Date()),
+                                        visible: visiblePollingTasks)
         guard !tasks.isEmpty else { return false }
         for task in tasks { enqueueAD20Task(task, proto: proto) }
         return true
@@ -2876,7 +2899,8 @@ extension OBDManager {
                     self.intakePressureKPa = Double(v); self.intakePressureSupported = true
                 } else if probing {
                     self.intakePressureSupported = false
-                    self.log("进气压力 PID 0B 探测无响应，判定不支持，停发")
+                    self.pollingScheduler.markUnsupported(.intakePressure)
+                    self.log("进气压力 PID 0B 探测无响应，判定不支持本连接停发")
                 }
             }
         case .ambientTemperature:

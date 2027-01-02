@@ -47,25 +47,40 @@ enum PollingTask: String, CaseIterable {
     }
 
     /// 目标启动周期。串行链路响应慢时实际周期会顺延，但优先级不被慢字段反超。
+    /// 2027-01-02 实车证据：单次响应约 0.35 秒，旧周期总需求远超链路
+    /// 吞吐（27 分钟 5234 请求、队列超时 212），慢参数刷新被拖到
+    /// 10-27 秒。故整体降频贴合真实吞吐：挡位 0.35 秒（批次首位，
+    /// 换挡感知 ≤1 秒）、转速/车速 0.3 秒，慢参数靠保底刷新保证。
     var interval: TimeInterval {
         switch self {
         case .gear:
-            return 0.15
+            return 0.35
         case .engineRPM, .vehicleSpeed:
-            return 0.2
+            return 0.3
         case .throttle, .fuelRate:
-            return 0.4
+            return 0.6
         case .maf, .engineLoad, .acceleratorPedalD, .acceleratorPedalE:
-            return 0.8
+            return 1.2
         case .batteryVoltage, .coolantTemperature, .oilTemperature,
              .transmissionTemperature:
-            return 2
+            return 4
         case .intakeTemperature, .intakePressure:
-            return 3
+            return 6
         case .ambientTemperature, .barometricPressure, .fuelLevel:
-            return 5
+            return 8
         case .probe:
-            return 10
+            return 15
+        }
+    }
+
+    /// 保底刷新上限：可见的非快任务距上次启动超过此值时，
+    /// 调度器强制给非快槽并优先服务等待最久者，防慢参数超 30 秒显 `--`。
+    var maxRefreshInterval: TimeInterval? {
+        switch tier {
+        case .fast: return nil
+        case .medium: return 4
+        case .low: return 8
+        case .probe: return 25
         }
     }
 
@@ -157,11 +172,19 @@ enum PollingTask: String, CaseIterable {
 struct PollingScheduler {
     /// 预测批次成本上限；超过则减少陪跑槽，保护挡位延迟。
     static let maxPredictedRoundCost: TimeInterval = 0.45
-    /// 正常轮次陪跑槽数：1 快 + 1 非快。
-    static let companionSlotsPerRound = 2
+    /// 正常轮次陪跑槽数：1 快 + 2 非快（2027-01-02 实车吞吐下
+    /// 1 非快槽慢参数间隔达 14 秒，2 槽压到约 8-11 秒）。
+    static let companionSlotsPerRound = 3
     static let defaultEstimatedCost: TimeInterval = 0.2
 
+    /// 非当前页可见任务的降频倍数（快任务与保底任务不受影响）。
+    static let nonVisibleIntervalMultiplier: TimeInterval = 4
+
     private(set) var lastStartedAt: [PollingTask: Date] = [:]
+    /// 本连接已确认不支持的任务：即使调用层仍放入 available 也不再选中，
+    /// reset（新连接）后才恢复探测。
+    private(set) var unsupported: Set<PollingTask> = []
+    private var lastVisible: Set<PollingTask>?
     private var firstSeenAt: [PollingTask: Date] = [:]
     private var virtualFinish: [PollingTask: Double] = [:]
     private var estimatedCost: [PollingTask: TimeInterval] = [:]
@@ -173,7 +196,13 @@ struct PollingScheduler {
     /// 高成本单陪跑轮次时，下一轮是否优先把槽给非快任务。
     private var singleSlotNonFastNext = false
 
+    mutating func markUnsupported(_ task: PollingTask) {
+        unsupported.insert(task)
+    }
+
     mutating func reset() {
+        unsupported = []
+        lastVisible = nil
         lastStartedAt = [:]
         firstSeenAt = [:]
         virtualFinish = [:]
@@ -186,8 +215,16 @@ struct PollingScheduler {
         singleSlotNonFastNext = false
     }
 
+    /// 有效周期：当前页不可见的非快任务降频 4 倍，把链路让给可见参数；
+    /// visible 为 nil（首页/驾驶舱全量显示）或任务可见/快任务时用原周期。
+    func effectiveInterval(for task: PollingTask) -> TimeInterval {
+        guard task.tier != .fast, let visible = lastVisible,
+              !visible.contains(task) else { return task.interval }
+        return task.interval * Self.nonVisibleIntervalMultiplier
+    }
+
     func dueDate(for task: PollingTask) -> Date? {
-        lastStartedAt[task]?.addingTimeInterval(task.interval)
+        lastStartedAt[task]?.addingTimeInterval(effectiveInterval(for: task))
     }
 
     func isDue(_ task: PollingTask, now: Date) -> Bool {
@@ -223,8 +260,13 @@ struct PollingScheduler {
     }
 
     /// 选择本轮批次（串行队列按返回顺序执行）并记录启动时刻。
-    mutating func select(now: Date, available: Set<PollingTask>) -> [PollingTask] {
+    /// visible 为当前页可见任务集（nil=全量可见）；不可见非快任务降频，
+    /// 且不享受保底刷新。已确认不支持的任务永不选中。
+    mutating func select(now: Date, available: Set<PollingTask>,
+                         visible: Set<PollingTask>? = nil) -> [PollingTask] {
         inferPreviousBatchCost(now: now)
+        lastVisible = visible
+        let available = available.subtracting(unsupported)
         for task in available where firstSeenAt[task] == nil {
             firstSeenAt[task] = now
         }
@@ -235,11 +277,29 @@ struct PollingScheduler {
         let fastPool = Array(due.filter { $0.tier == .fast && $0 != .gear })
         let nonFastPool = Array(due.filter { $0.tier != .fast })
 
+        // 保底刷新：可见非快任务等待超过 maxRefreshInterval 时，
+        // 本轮强制双槽且非快槽给等待最久者，不被高成本单槽轮次拖过上限。
+        let guaranteeTasks = nonFastPool
+            .filter { task in
+                guard let limit = task.maxRefreshInterval,
+                      visible?.contains(task) ?? true else { return false }
+                let since = lastStartedAt[task] ?? firstSeenAt[task] ?? now
+                return now.timeIntervalSince(since) >= limit
+            }
+            .sorted { lhs, rhs in
+                let lSince = lastStartedAt[lhs] ?? firstSeenAt[lhs] ?? now
+                let rSince = lastStartedAt[rhs] ?? firstSeenAt[rhs] ?? now
+                return lSince < rSince
+            }
+        let guaranteeTask = guaranteeTasks.first
+
         var slots = Self.companionSlotsPerRound
         let predicted = (gearDue ? estimatedCost(for: .gear) : 0)
             + (pick(fastPool, now: now).map { estimatedCost(for: $0) } ?? 0)
             + (pick(nonFastPool, now: now).map { estimatedCost(for: $0) } ?? 0)
-        if predicted > Self.maxPredictedRoundCost {
+        if guaranteeTask != nil {
+            slots = Self.companionSlotsPerRound
+        } else if predicted > Self.maxPredictedRoundCost {
             slots = 1
         } else if !gearDue, available.contains(.gear),
                   let gearDueDate = dueDate(for: .gear),
@@ -250,8 +310,8 @@ struct PollingScheduler {
         }
 
         let poolOrder: [[PollingTask]]
-        if slots == 2 {
-            poolOrder = [fastPool, nonFastPool]
+        if slots >= 2 {
+            poolOrder = [fastPool, nonFastPool, nonFastPool]
         } else {
             poolOrder = singleSlotNonFastNext ? [nonFastPool, fastPool]
                                               : [fastPool, nonFastPool]
@@ -260,6 +320,10 @@ struct PollingScheduler {
         var companions: [PollingTask] = []
         for pool in poolOrder {
             let candidates = pool.filter { !companions.contains($0) }
+            if let overdue = guaranteeTasks.first(where: { candidates.contains($0) }) {
+                companions.append(overdue)
+                continue
+            }
             let fallback = Array(due.filter { $0 != .gear && !companions.contains($0) })
             if let chosen = pick(candidates.isEmpty ? fallback : candidates, now: now) {
                 companions.append(chosen)
@@ -272,7 +336,7 @@ struct PollingScheduler {
         let selected = (gearDue ? [PollingTask.gear] : []) + companions
         for task in selected {
             lastStartedAt[task] = now
-            virtualFinish[task, default: 0] += estimatedCost(for: task) * task.interval
+            virtualFinish[task, default: 0] += estimatedCost(for: task) * effectiveInterval(for: task)
         }
         lastSelectAt = now
         lastBatch = selected
